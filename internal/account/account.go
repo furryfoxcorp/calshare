@@ -87,12 +87,34 @@ func (s *Service) Purge(ctx context.Context, target, actor *storage.User) error 
 		return ErrSelfPurge
 	}
 	s.cancelOrganizedEvents(ctx, target)
-	if s.drainer != nil {
-		if _, err := s.drainer.Drain(ctx); err != nil {
+	s.drainOutbound(ctx)
+	return s.db.PurgeUser(ctx, target.ID)
+}
+
+// maxDrainRounds bounds the pre-purge drain so a large backlog cannot spin
+// forever. Each Drain call flushes a batch; a target organizing many events can
+// enqueue more CANCELs than one batch sends, so we loop until nothing more is
+// due (or the cap is hit), otherwise the overflow would be cascade-deleted
+// unsent when the user row goes.
+const maxDrainRounds = 100
+
+// drainOutbound best-effort flushes the outbound queue so freshly enqueued
+// CANCELs leave before the purge cascade-deletes them. It is a no-op when no
+// drainer is wired (CLI and tests). Errors are logged, never fatal.
+func (s *Service) drainOutbound(ctx context.Context) {
+	if s.drainer == nil {
+		return
+	}
+	for i := 0; i < maxDrainRounds; i++ {
+		n, err := s.drainer.Drain(ctx)
+		if err != nil {
 			s.warn("drain cancels before purge", err)
+			return
+		}
+		if n == 0 {
+			return
 		}
 	}
-	return s.db.PurgeUser(ctx, target.ID)
 }
 
 // cancelOrganizedEvents enqueues CANCEL for every scheduled event the target

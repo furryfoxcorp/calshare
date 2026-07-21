@@ -131,6 +131,45 @@ func TestPurgeDrainsBeforeDeletingUser(t *testing.T) {
 	}
 }
 
+// batchDrainer reports a non-empty batch for the first few Drain calls, then
+// zero, standing in for a sender that flushes a bounded batch per call. It
+// proves Purge keeps draining until the queue is empty rather than flushing a
+// single batch and leaving the overflow to be cascade-deleted.
+type batchDrainer struct {
+	remaining int
+	calls     int
+}
+
+func (d *batchDrainer) Drain(ctx context.Context) (int, error) {
+	d.calls++
+	if d.remaining > 0 {
+		d.remaining--
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func TestPurgeDrainsUntilEmpty(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, nil)
+	admin, _ := db.UpsertUserOnLogin(ctx, "admin", "admin@example.com", "Admin")
+	db.SetAdmin(ctx, "admin@example.com", true)
+	admin, _ = db.UserByID(ctx, admin.ID)
+	target, _ := db.UpsertUserOnLogin(ctx, "t", "target@example.com", "Target")
+
+	drainer := &batchDrainer{remaining: 3}
+	svc.SetDrainer(drainer)
+
+	if err := svc.Purge(ctx, target, admin); err != nil {
+		t.Fatal(err)
+	}
+	// 3 non-empty batches, then one empty batch that stops the loop.
+	if drainer.calls != 4 {
+		t.Fatalf("Drain called %d times, want 4 (drain until empty)", drainer.calls)
+	}
+}
+
 func TestPurgeSafeWithNilDrainer(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()
