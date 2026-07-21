@@ -560,3 +560,14 @@ func TestMkcolForeignPrincipalForbidden(t *testing.T) {
 		t.Fatalf("MKCOL under another principal = %d, want 403", res.StatusCode)
 	}
 }
+
+func TestDeactivatedUserRejectedOnCalDAV(t *testing.T) {
+	f := newFixture(t)
+	if err := f.db.DeactivateUser(context.Background(), f.user.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	res := f.do(t, "PROPFIND", "/dav/"+testEmail+"/", "", map[string]string{"Depth": "0"})
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("deactivated user CalDAV status = %d, want 401", res.StatusCode)
+	}
+}

@@ -126,6 +126,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, secret string) {
 		http.NotFound(w, r)
 		return
 	}
+	owner, err := s.db.UserByID(r.Context(), view.UserID)
+	if err != nil || owner.DeactivatedAt != nil {
+		http.NotFound(w, r)
+		return
+	}
 	body, err := s.render(r, view)
 	if err != nil {
 		http.Error(w, "could not build calendar", http.StatusInternalServerError)
