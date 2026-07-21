@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // newTestDB opens a migrated database in a temp dir.
@@ -86,3 +87,35 @@ func TestForeignKeysEnabled(t *testing.T) {
 		t.Errorf("foreign_keys = %d, want 1", fk)
 	}
 }
+
+func TestMigration005AddsColumnsAndFKActions(t *testing.T) {
+	db := newTestDB(t) // runs all migrations
+	ctx := context.Background()
+
+	// New columns are readable and default to NULL.
+	u, err := db.UpsertUserOnLogin(ctx, "sub-del", "del@example.com", "Del")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.DeactivatedAt != nil || u.PurgeAfter != nil {
+		t.Fatalf("new user should have nil deactivated_at/purge_after, got %v/%v", u.DeactivatedAt, u.PurgeAfter)
+	}
+
+	// audit_events.actor_user_id SET NULL fires on user delete.
+	other, _ := db.UpsertUserOnLogin(ctx, "sub-actor", "actor@example.com", "Actor")
+	if _, err := db.ExecContext(ctx,
+		"INSERT INTO audit_events (ts, actor_user_id, actor_kind, event) VALUES (?, ?, 'user', 'test')",
+		fmtTS(nowUTCForTest()), other.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "DELETE FROM users WHERE id = ?", other.ID); err != nil {
+		t.Fatalf("delete with audit ref should not fail after FK action: %v", err)
+	}
+	var nulls int
+	db.QueryRowContext(ctx, "SELECT count(*) FROM audit_events WHERE actor_user_id IS NULL").Scan(&nulls)
+	if nulls != 1 {
+		t.Fatalf("audit actor_user_id should be NULL after purge, got %d null rows", nulls)
+	}
+}
+
+func nowUTCForTest() time.Time { return time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC) }

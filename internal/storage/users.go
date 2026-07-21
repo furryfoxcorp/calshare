@@ -19,14 +19,16 @@ var ErrEmailTaken = errors.New("storage: email already in use by another account
 
 // User mirrors a row in the users table.
 type User struct {
-	ID          int64
-	OIDCSub     string
-	Email       string
-	DisplayName string
-	IsAdmin     bool
-	DisplayTZ   string
-	CreatedAt   time.Time
-	LastLoginAt *time.Time
+	ID            int64
+	OIDCSub       string
+	Email         string
+	DisplayName   string
+	IsAdmin       bool
+	DisplayTZ     string
+	CreatedAt     time.Time
+	LastLoginAt   *time.Time
+	DeactivatedAt *time.Time
+	PurgeAfter    *time.Time
 }
 
 // parseTime parses a stored RFC3339 timestamp. It stays fail-closed (a
@@ -46,8 +48,8 @@ func parseTime(s string) time.Time {
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var created string
-	var last sql.NullString
-	err := row.Scan(&u.ID, &u.OIDCSub, &u.Email, &u.DisplayName, &u.IsAdmin, &u.DisplayTZ, &created, &last)
+	var last, deact, purge sql.NullString
+	err := row.Scan(&u.ID, &u.OIDCSub, &u.Email, &u.DisplayName, &u.IsAdmin, &u.DisplayTZ, &created, &last, &deact, &purge)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -59,10 +61,18 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 		t := parseTime(last.String)
 		u.LastLoginAt = &t
 	}
+	if deact.Valid {
+		t := parseTime(deact.String)
+		u.DeactivatedAt = &t
+	}
+	if purge.Valid {
+		t := parseTime(purge.String)
+		u.PurgeAfter = &t
+	}
 	return &u, nil
 }
 
-const userCols = "id, oidc_sub, email, display_name, is_admin, display_tz, created_at, last_login_at"
+const userCols = "id, oidc_sub, email, display_name, is_admin, display_tz, created_at, last_login_at, deactivated_at, purge_after"
 
 // UpsertUserOnLogin inserts a new user keyed by OIDC sub, or updates the
 // email, display name, and last_login_at of an existing one. It returns the
@@ -153,4 +163,98 @@ func (db *DB) SetAdmin(ctx context.Context, email string, admin bool) error {
 func (db *DB) SetDisplayTZ(ctx context.Context, userID int64, tz string) error {
 	_, err := db.ExecContext(ctx, "UPDATE users SET display_tz = ? WHERE id = ?", tz, userID)
 	return err
+}
+
+// DeactivateUser marks a user deactivated and, when purgeAfter is non-nil, arms
+// the auto-purge timer. It also deletes the user's sessions so any live web
+// session ends immediately. App passwords and data are retained so a restore is
+// possible; the auth layer blocks access while deactivated.
+func (db *DB) DeactivateUser(ctx context.Context, userID int64, purgeAfter *time.Time) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var pa any
+	if purgeAfter != nil {
+		pa = fmtTS(*purgeAfter)
+	}
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE users SET deactivated_at = ?, purge_after = ? WHERE id = ?",
+		nowUTC(), pa, userID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RestoreUser clears the deactivation and purge timer.
+func (db *DB) RestoreUser(ctx context.Context, userID int64) error {
+	_, err := db.ExecContext(ctx,
+		"UPDATE users SET deactivated_at = NULL, purge_after = NULL WHERE id = ?", userID)
+	return err
+}
+
+// PurgeUser hard-deletes a user. Owned data cascades and scheduling/audit
+// references are set null by the schema. The caller is responsible for any
+// pre-delete work (for example sending CANCELs); this method is a pure delete.
+func (db *DB) PurgeUser(ctx context.Context, userID int64) error {
+	res, err := db.ExecContext(ctx, "DELETE FROM users WHERE id = ?", userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UsersDueForPurge returns deactivated users whose purge timer is at or before
+// now, for the sweep to hard-delete.
+func (db *DB) UsersDueForPurge(ctx context.Context, now time.Time) ([]User, error) {
+	rows, err := db.QueryContext(ctx,
+		"SELECT "+userCols+" FROM users WHERE purge_after IS NOT NULL AND purge_after <= ? ORDER BY id",
+		fmtTS(now))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *u)
+	}
+	return out, rows.Err()
+}
+
+// AdminCount returns how many active (non-deactivated) admin accounts exist.
+// A deactivated admin does not count: they cannot use the account, so they do
+// not satisfy the last-admin guardrail.
+func (db *DB) AdminCount(ctx context.Context) (int, error) {
+	var n int
+	err := db.QueryRowContext(ctx, "SELECT count(*) FROM users WHERE is_admin = 1 AND deactivated_at IS NULL").Scan(&n)
+	return n, err
+}
+
+// IsLastAdmin reports whether userID is an admin and the only ACTIVE one. A
+// deactivated admin is never "the last admin" for this check: they are not
+// counted in AdminCount, so they cannot be the one active admin it refers to.
+func (db *DB) IsLastAdmin(ctx context.Context, userID int64) (bool, error) {
+	u, err := db.UserByID(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	if !u.IsAdmin || u.DeactivatedAt != nil {
+		return false, nil
+	}
+	n, err := db.AdminCount(ctx)
+	if err != nil {
+		return false, err
+	}
+	return n <= 1, nil
 }

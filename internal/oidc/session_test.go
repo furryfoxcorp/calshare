@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/furryfoxcorp/calshare/internal/storage"
 )
@@ -146,6 +147,41 @@ func sessionIPFromCookie(t *testing.T, m *Manager, rec *httptest.ResponseRecorde
 		t.Fatalf("SessionByID: %v", err)
 	}
 	return sess.ClientIP
+}
+
+func TestDeactivatedUserSessionRejected(t *testing.T) {
+	db, u := newDB(t)
+	m := NewManager(db, []byte("0123456789abcdef0123456789abcdef"), false)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	if err := m.StartSession(rec, req, u.ID); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	cookie := rec.Result().Cookies()[0]
+
+	// Deactivate the user directly, leaving the session row in place. This
+	// simulates a session that was already live when deactivation happened
+	// elsewhere (DeactivateUser itself also deletes sessions, which would mask
+	// this check), so the lookup path must be the thing rejecting the user.
+	if _, err := db.ExecContext(context.Background(),
+		"UPDATE users SET deactivated_at = ? WHERE id = ?", time.Now().UTC().Format(time.RFC3339Nano), u.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	protected := m.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req2 := httptest.NewRequest("GET", "/dashboard", nil)
+	req2.AddCookie(cookie)
+	rec2 := httptest.NewRecorder()
+	protected.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusSeeOther {
+		t.Fatalf("deactivated user session status = %d, want 303 redirect to /login", rec2.Code)
+	}
+	if loc := rec2.Header().Get("Location"); loc != "/login" {
+		t.Errorf("redirect to %q, want /login", loc)
+	}
 }
 
 func TestClearSessionLogsOut(t *testing.T) {

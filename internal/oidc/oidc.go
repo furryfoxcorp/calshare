@@ -155,6 +155,10 @@ func (a *Authenticator) Callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not sign you in", http.StatusInternalServerError)
 		return
 	}
+	if user.DeactivatedAt != nil {
+		http.Error(w, "this account is deactivated", http.StatusForbidden)
+		return
+	}
 	if _, isAdmin := a.cfg.AdminEmails[strings.ToLower(claims.Email)]; isAdmin && !user.IsAdmin {
 		_ = a.db.SetAdmin(r.Context(), claims.Email, true)
 	}

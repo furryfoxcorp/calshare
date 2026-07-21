@@ -27,6 +27,10 @@ func (s *Server) basicAuth(next http.Handler) http.Handler {
 			http.Error(w, "auth error", http.StatusInternalServerError)
 			return
 		}
+		if user.DeactivatedAt != nil {
+			challenge(w)
+			return
+		}
 		// Record usage without blocking the request on a write failure.
 		_ = s.db.TouchAppPassword(r.Context(), ap.ID, clientIP(r, s.trustProxy))
 

@@ -262,3 +262,14 @@ func TestShareNamedURLResolves(t *testing.T) {
 		t.Fatalf("named PROPFIND status = %d, want 405", w.Result().StatusCode)
 	}
 }
+
+func TestShareDeactivatedOwnerIs404(t *testing.T) {
+	s := newSetup(t, "")
+	if err := s.db.DeactivateUser(context.Background(), s.view.UserID, nil); err != nil {
+		t.Fatal(err)
+	}
+	res := s.get(t, "/share/"+s.secret+".ics", false, "")
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("deactivated owner share status = %d, want 404", res.StatusCode)
+	}
+}

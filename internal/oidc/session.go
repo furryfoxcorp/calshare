@@ -93,6 +93,9 @@ func (m *Manager) lookup(r *http.Request) (*storage.User, bool) {
 	if err != nil {
 		return nil, false
 	}
+	if user.DeactivatedAt != nil {
+		return nil, false
+	}
 	_ = m.db.TouchSession(r.Context(), id, SessionTTL, clientIP(r, m.trustProxy))
 	return user, true
 }

@@ -1,9 +1,11 @@
 package web
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
+	"github.com/furryfoxcorp/calshare/internal/account"
 	"github.com/furryfoxcorp/calshare/internal/oidc"
 	"github.com/furryfoxcorp/calshare/internal/storage"
 )
@@ -58,6 +60,29 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		_ = s.db.SetDisplayTZ(r.Context(), user.ID, tz)
 	}
 	http.Redirect(w, r, "/profile", http.StatusSeeOther)
+}
+
+// handleDeleteAccount lets a signed-in user deactivate their own account. It
+// arms the 30 day purge timer (selfService=true) and drops the user's
+// sessions, same as an admin deactivation but self-initiated. The last admin
+// cannot delete themselves; they must hand off admin first.
+func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	user, ok := oidc.UserFromContext(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if err := s.accounts().Deactivate(r.Context(), user, true); err != nil {
+		if errors.Is(err, account.ErrLastAdmin) {
+			http.Error(w, "the last admin cannot delete their own account; hand off admin first", http.StatusConflict)
+			return
+		}
+		http.Error(w, "error", http.StatusInternalServerError)
+		return
+	}
+	s.audited(r, "account.self_delete", "user", user.ID, nil)
+	s.sessions.ClearSession(w, r)
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
 // commonZones is a short list offered on the profile page.

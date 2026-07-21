@@ -49,6 +49,14 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not sign in", http.StatusInternalServerError)
 		return
 	}
+	if user.DeactivatedAt != nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = s.login.ExecuteTemplate(w, "login.html", struct {
+			Error    string
+			DevLogin bool
+		}{"This account is deactivated.", true})
+		return
+	}
 	_ = s.db.SetAdmin(r.Context(), email, true)
 	if err := s.sessions.StartSession(w, r, user.ID); err != nil {
 		http.Error(w, "could not start session", http.StatusInternalServerError)

@@ -51,6 +51,7 @@ func newAdminCmd() *cobra.Command {
 			})
 		},
 	})
+	cmd.AddCommand(newUserCmd())
 	return cmd
 }
 

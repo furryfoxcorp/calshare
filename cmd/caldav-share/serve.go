@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/furryfoxcorp/calshare/internal/account"
 	"github.com/furryfoxcorp/calshare/internal/audit"
 	"github.com/furryfoxcorp/calshare/internal/caldav"
 	"github.com/furryfoxcorp/calshare/internal/imip"
@@ -99,6 +100,16 @@ func runServe(cmd *cobra.Command) error {
 		sched = scheduling.New(db)
 	}
 
+	// Built once, used both as the background sender goroutine (only started
+	// when SMTP is configured, below) and as the synchronous drainer that a
+	// purge uses to flush CANCELs before the target's queue rows are
+	// cascade-deleted.
+	smtpCfg := imip.SMTPConfig{
+		Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Pass: cfg.SMTPPass,
+		TLS: cfg.SMTPTLS, FromOverride: cfg.IMIPFromOverride, ReplyAddress: cfg.IMIPReplyAddress,
+	}
+	sender := imip.NewSender(db, smtpCfg, logger)
+
 	mux := http.NewServeMux()
 	caldav.NewServer(db, "/dav", cfg.TrustProxyHeaders, sched).Register(mux)
 	shareSrv := share.NewServer(db)
@@ -106,6 +117,7 @@ func runServe(cmd *cobra.Command) error {
 	shareSrv.Register(mux)
 	webSrv := web.NewServer(db, sessions, auth, audit.New(db, logger), sched, dataKey, cfg.ExternalURL)
 	webSrv.SetTrustProxy(cfg.TrustProxyHeaders)
+	webSrv.SetPurgeDrainer(sender)
 	if pw := os.Getenv("CALDAV_DEV_LOGIN_PASSWORD"); pw != "" {
 		webSrv.EnableDevLogin(os.Getenv("CALDAV_DEV_LOGIN_EMAIL"), pw)
 		logger.Warn("development login is ENABLED; never use this in production")
@@ -125,16 +137,17 @@ func runServe(cmd *cobra.Command) error {
 	// those tables (and the PKCE verifiers/nonces they hold) don't grow forever.
 	go reapExpired(ctx, db, logger)
 
+	// Hard-purge accounts past their self-service deactivation grace period.
+	acct := account.New(db, sched, logger)
+	acct.SetDrainer(sender)
+	go sweepPurges(ctx, acct, logger)
+
 	// Poll external ICS feeds in the background.
 	go sources.New(db, cfg.ICSDefaultPollInterval, dataKey, logger).Run(ctx)
 
 	// Send queued external invitations over SMTP, and poll for replies.
-	smtpCfg := imip.SMTPConfig{
-		Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Pass: cfg.SMTPPass,
-		TLS: cfg.SMTPTLS, FromOverride: cfg.IMIPFromOverride, ReplyAddress: cfg.IMIPReplyAddress,
-	}
 	if smtpCfg.Configured() {
-		go imip.NewSender(db, smtpCfg, logger).Run(ctx)
+		go sender.Run(ctx)
 	} else {
 		logger.Info("SMTP not configured; external invitations will be queued but not sent")
 	}
@@ -180,6 +193,28 @@ func reapExpired(ctx context.Context, db *storage.DB, logger *slog.Logger) {
 			logger.Warn("purge expired rows failed", "err", err)
 		} else if n > 0 {
 			logger.Debug("purged expired rows", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// sweepPurges hard-purges accounts past their self-service grace timer once an
+// hour until the context is cancelled.
+func sweepPurges(ctx context.Context, acct *account.Service, logger *slog.Logger) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		if n, err := acct.SweepDuePurges(ctx, time.Now().UTC()); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("purge sweep failed", "err", err)
+		} else if n > 0 {
+			logger.Info("purged accounts past grace period", "count", n)
 		}
 		select {
 		case <-ctx.Done():

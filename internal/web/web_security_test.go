@@ -127,6 +127,49 @@ func TestDevLoginPasswordComparison(t *testing.T) {
 	}
 }
 
+// TestDevLoginRejectsDeactivatedUser proves the dev-login path checks
+// DeactivatedAt the same way the OIDC callback does, so a deactivated user
+// cannot bypass the block by using the local dev password sign-in.
+func TestDevLoginRejectsDeactivatedUser(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "web.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create the dev-login user, deactivated, so UpsertUserOnLogin finds
+	// it already marked deactivated_at (matching a real deactivate-then-try-
+	// to-log-back-in scenario).
+	u, err := db.UpsertUserOnLogin(context.Background(), "dev|dev@localhost", "dev@localhost", "Dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeactivateUser(context.Background(), u.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	key := []byte("0123456789abcdef0123456789abcdef")
+	sessions := oidc.NewManager(db, key, false)
+	srv := NewServer(db, sessions, nil, nil, nil, nil, "https://calendar.example.com")
+	srv.EnableDevLogin("dev@localhost", "s3cret-password")
+	mux := http.NewServeMux()
+	srv.Register(mux)
+
+	req := httptest.NewRequest("POST", "/dev-login", strings.NewReader("password=s3cret-password"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if len(rec.Result().Cookies()) != 0 {
+		t.Error("deactivated user was granted a session cookie")
+	}
+	if !strings.Contains(rec.Body.String(), "deactivated") {
+		t.Errorf("response did not mention deactivation:\n%s", rec.Body.String())
+	}
+}
+
 func TestUpdateViewRejectsBlankName(t *testing.T) {
 	h := setup(t)
 	v, _ := h.db.CreateView(context.Background(), &storage.View{UserID: h.user.ID, Name: "Original", Preset: "busy"})
