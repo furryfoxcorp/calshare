@@ -349,13 +349,22 @@ func (o *Object) Transparent() bool {
 	return m != nil && textProp(m, "TRANSP") == "TRANSPARENT"
 }
 
-// Private reports whether the event is marked private or confidential.
-func (o *Object) Private() bool {
+// Class returns the normalized (upper-case) CLASS of the master component, or
+// "" when unset. Per RFC 5545 the default is PUBLIC. Comparison is
+// case-insensitive because the enumerated values are, and lenient clients emit
+// mixed case.
+func (o *Object) Class() string {
 	m := o.master()
 	if m == nil {
-		return false
+		return ""
 	}
-	switch textProp(m, "CLASS") {
+	return strings.ToUpper(strings.TrimSpace(textProp(m, "CLASS")))
+}
+
+// Private reports whether the event is marked private or confidential (either
+// value restricts who may see the details).
+func (o *Object) Private() bool {
+	switch o.Class() {
 	case "PRIVATE", "CONFIDENTIAL":
 		return true
 	}

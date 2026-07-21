@@ -80,6 +80,20 @@ func eventICS(uid string) string {
 		"\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 }
 
+// classifiedICS builds an event with a CLASS and secret detail fields, used to
+// verify privacy redaction. class may be "" (public), "PRIVATE", or
+// "CONFIDENTIAL".
+func classifiedICS(uid, class string) string {
+	classLine := ""
+	if class != "" {
+		classLine = "CLASS:" + class + "\r\n"
+	}
+	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nBEGIN:VEVENT\r\nUID:" + uid +
+		"\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\n" +
+		classLine +
+		"SUMMARY:SUMMARY-" + uid + "\r\nDESCRIPTION:DESC-" + uid + "\r\nLOCATION:LOC-" + uid + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
 func TestUnauthenticated(t *testing.T) {
 	f := newFixture(t)
 	req := httptest.NewRequest("PROPFIND", "/dav/", nil)
@@ -265,6 +279,91 @@ func TestSharedCalendarReadVsWrite(t *testing.T) {
 	f.db.GrantCalendarAccess(ctx, f.cal.ID, grantee.ID, storage.AccessReadWrite)
 	if res := asGrantee("PUT", wObj, eventICS("byzoe")); res.StatusCode != http.StatusCreated && res.StatusCode != http.StatusNoContent {
 		t.Fatalf("read-write PUT = %d, want 201/204", res.StatusCode)
+	}
+}
+
+func TestReadOnlyShareRedactsByClass(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	grantee, _ := f.db.UpsertUserOnLogin(ctx, "g", "zoe@example.com", "Zoe")
+	const granteePass = "zoe-device-000000"
+	f.db.CreateAppPassword(ctx, grantee.ID, "Zoe Mac", granteePass)
+
+	base := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/"
+	f.do(t, "PUT", base+"pub.ics", classifiedICS("pub", ""), map[string]string{"Content-Type": "text/calendar"})
+	f.do(t, "PUT", base+"priv.ics", classifiedICS("priv", "PRIVATE"), map[string]string{"Content-Type": "text/calendar"})
+	f.do(t, "PUT", base+"conf.ics", classifiedICS("conf", "CONFIDENTIAL"), map[string]string{"Content-Type": "text/calendar"})
+
+	f.db.GrantCalendarAccess(ctx, f.cal.ID, grantee.ID, storage.AccessRead)
+
+	asGrantee := func(method, path string) *http.Response {
+		req := httptest.NewRequest(method, path, nil)
+		req.SetBasicAuth("zoe@example.com", granteePass)
+		w := httptest.NewRecorder()
+		f.srv.Handler().ServeHTTP(w, req)
+		return w.Result()
+	}
+
+	// PRIVATE: hidden entirely (404).
+	if res := asGrantee("GET", base+"priv.ics"); res.StatusCode != http.StatusNotFound {
+		t.Errorf("read-only GET of PRIVATE event = %d, want 404", res.StatusCode)
+	}
+
+	// CONFIDENTIAL: visible but reduced to a busy block, no detail leaks.
+	res := asGrantee("GET", base+"conf.ics")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("read-only GET of CONFIDENTIAL event = %d, want 200", res.StatusCode)
+	}
+	got := body(t, res)
+	for _, secret := range []string{"SUMMARY-conf", "DESC-conf", "LOC-conf"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("CONFIDENTIAL redaction leaked %q:\n%s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "20260105T090000Z") {
+		t.Errorf("CONFIDENTIAL busy block lost its time:\n%s", got)
+	}
+	if !strings.Contains(got, "Busy") {
+		t.Errorf("CONFIDENTIAL busy block missing generic SUMMARY:\n%s", got)
+	}
+
+	// PUBLIC: full detail passes through to a read-only sharee.
+	res = asGrantee("GET", base+"pub.ics")
+	if pub := body(t, res); !strings.Contains(pub, "SUMMARY-pub") {
+		t.Errorf("public event detail was redacted for a read-only sharee:\n%s", pub)
+	}
+
+	// A calendar-query REPORT must not enumerate the PRIVATE event and must not
+	// leak CONFIDENTIAL detail.
+	report := `<?xml version="1.0"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><d:getetag/><c:calendar-data/></d:prop>
+  <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/></c:comp-filter></c:filter>
+</c:calendar-query>`
+	qreq := httptest.NewRequest("REPORT", base, strings.NewReader(report))
+	qreq.SetBasicAuth("zoe@example.com", granteePass)
+	qreq.Header.Set("Depth", "1")
+	qreq.Header.Set("Content-Type", "application/xml")
+	qw := httptest.NewRecorder()
+	f.srv.Handler().ServeHTTP(qw, qreq)
+	list := body(t, qw.Result())
+	if strings.Contains(list, "priv.ics") {
+		t.Errorf("calendar-query exposed a PRIVATE event to a read-only sharee:\n%s", list)
+	}
+	// Detail from the private and confidential events must not appear; the
+	// public event's own detail legitimately does.
+	for _, secret := range []string{"SUMMARY-priv", "DESC-priv", "LOC-priv", "SUMMARY-conf", "DESC-conf", "LOC-conf"} {
+		if strings.Contains(list, secret) {
+			t.Errorf("calendar-query leaked %q to a read-only sharee:\n%s", secret, list)
+		}
+	}
+
+	// The owner still sees everything unredacted.
+	if res := f.do(t, "GET", base+"priv.ics", "", nil); res.StatusCode != http.StatusOK {
+		t.Errorf("owner GET of own PRIVATE event = %d, want 200", res.StatusCode)
+	}
+	if owner := body(t, f.do(t, "GET", base+"conf.ics", "", nil)); !strings.Contains(owner, "SUMMARY-conf") {
+		t.Errorf("owner's own CONFIDENTIAL event was redacted:\n%s", owner)
 	}
 }
 

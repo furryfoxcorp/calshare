@@ -173,8 +173,10 @@ func (s *Server) handleFreeBusy(w http.ResponseWriter, r *http.Request, body []b
 		if obj.Transparent() || obj.Cancelled() {
 			continue
 		}
-		// Private events only count as busy for the owner.
-		if obj.Private() && level != storage.AccessOwner {
+		// A PRIVATE event is hidden from non-owners entirely; a CONFIDENTIAL
+		// event still contributes its busy time (only the details are private),
+		// which is exactly what a free/busy period conveys.
+		if obj.Class() == "PRIVATE" && level != storage.AccessOwner {
 			continue
 		}
 		// Report every occurrence that OVERLAPS the window, not just those whose
