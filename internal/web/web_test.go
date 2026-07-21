@@ -2,8 +2,10 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -165,6 +167,114 @@ func TestRevokeDevice(t *testing.T) {
 
 func itoa(n int64) string {
 	return strconv.FormatInt(n, 10)
+}
+
+// mustUser creates (or fetches) a user with the given email for use as an
+// admin action's target.
+func (h *harness) mustUser(t *testing.T, email string) *storage.User {
+	t.Helper()
+	u, err := h.db.UpsertUserOnLogin(context.Background(), email, email, email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+// postAdmin promotes the harness user to admin and issues an authenticated
+// POST as that admin.
+func (h *harness) postAdmin(t *testing.T, path string, form url.Values) *http.Response {
+	t.Helper()
+	if err := h.db.SetAdmin(context.Background(), h.user.Email, true); err != nil {
+		t.Fatal(err)
+	}
+	rec := h.req(t, "POST", path, form.Encode())
+	return rec.Result()
+}
+
+func TestAdminPurgeRequiresMatchingEmail(t *testing.T) {
+	h := setup(t)
+	target := h.mustUser(t, "victim@example.com")
+
+	// Wrong confirmation email -> 400, user still present.
+	res := h.postAdmin(t, "/admin/users/purge", url.Values{
+		"user_id": {fmt.Sprint(target.ID)}, "confirm_email": {"wrong@example.com"},
+	})
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("mismatched confirm email status = %d, want 400", res.StatusCode)
+	}
+	if _, err := h.db.UserByID(context.Background(), target.ID); err != nil {
+		t.Fatal("user should still exist after failed confirm")
+	}
+}
+
+func TestAdminPurgeWithMatchingEmailDeletesUser(t *testing.T) {
+	h := setup(t)
+	target := h.mustUser(t, "victim@example.com")
+
+	res := h.postAdmin(t, "/admin/users/purge", url.Values{
+		"user_id": {fmt.Sprint(target.ID)}, "confirm_email": {"Victim@Example.com"},
+	})
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("purge status = %d, want 303", res.StatusCode)
+	}
+	if loc := res.Header.Get("Location"); loc != "/admin" {
+		t.Errorf("purge redirect = %q, want /admin", loc)
+	}
+	if _, err := h.db.UserByID(context.Background(), target.ID); err == nil {
+		t.Fatal("user should be gone after matching confirm")
+	}
+}
+
+func TestAdminDeactivateAndRestoreUser(t *testing.T) {
+	h := setup(t)
+	target := h.mustUser(t, "victim@example.com")
+
+	res := h.postAdmin(t, "/admin/users/deactivate", url.Values{"user_id": {fmt.Sprint(target.ID)}})
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("deactivate status = %d, want 303", res.StatusCode)
+	}
+	got, err := h.db.UserByID(context.Background(), target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DeactivatedAt == nil {
+		t.Fatal("user should be deactivated")
+	}
+
+	res = h.postAdmin(t, "/admin/users/restore", url.Values{"user_id": {fmt.Sprint(target.ID)}})
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("restore status = %d, want 303", res.StatusCode)
+	}
+	got, err = h.db.UserByID(context.Background(), target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DeactivatedAt != nil {
+		t.Fatal("user should be restored")
+	}
+}
+
+func TestAdminUserRoutesForbiddenForNonAdmin(t *testing.T) {
+	h := setup(t)
+	target := h.mustUser(t, "victim@example.com")
+
+	cases := []struct {
+		path string
+		form url.Values
+	}{
+		{"/admin/users/deactivate", url.Values{"user_id": {fmt.Sprint(target.ID)}}},
+		{"/admin/users/restore", url.Values{"user_id": {fmt.Sprint(target.ID)}}},
+		{"/admin/users/purge", url.Values{"user_id": {fmt.Sprint(target.ID)}, "confirm_email": {target.Email}}},
+	}
+	for _, tc := range cases {
+		rec := h.req(t, "POST", tc.path, tc.form.Encode())
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s as non-admin status = %d, want 403", tc.path, rec.Code)
+		}
+	}
+	if _, err := h.db.UserByID(context.Background(), target.ID); err != nil {
+		t.Fatal("non-admin actions should not have affected the target")
+	}
 }
 
 func TestCreateViewRedirectsToDetail(t *testing.T) {

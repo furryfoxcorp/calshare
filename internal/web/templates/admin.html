@@ -8,8 +8,27 @@
   <div class="panel">
     {{range .Data.Users}}
     <div class="row">
-      <span class="grow"><span class="title">{{.DisplayName}}</span><div class="meta">{{.Email}}{{if .IsAdmin}} &middot; admin{{end}}</div></span>
+      <span class="grow">
+        <span class="title">{{.DisplayName}}</span>
+        <div class="meta">{{.Email}}{{if .IsAdmin}} &middot; admin{{end}}{{if .DeactivatedAt}} &middot; deactivated{{end}}</div>
+      </span>
       <span class="meta">joined {{date .CreatedAt}}</span>
+      {{if .DeactivatedAt}}
+      <form method="post" action="/admin/users/restore" style="margin:0">
+        <input type="hidden" name="user_id" value="{{.ID}}">
+        <button class="btn btn-secondary btn-sm" type="submit">Restore</button>
+      </form>
+      {{else}}
+      <form method="post" action="/admin/users/deactivate" style="margin:0">
+        <input type="hidden" name="user_id" value="{{.ID}}">
+        <button class="btn btn-secondary btn-sm" type="submit">Deactivate</button>
+      </form>
+      {{end}}
+      <form method="post" action="/admin/users/purge" style="margin:0;display:flex;gap:6px;align-items:center">
+        <input type="hidden" name="user_id" value="{{.ID}}">
+        <input type="text" name="confirm_email" placeholder="type email to confirm" size="20">
+        <button class="btn btn-danger btn-sm" type="submit">Purge</button>
+      </form>
     </div>
     {{end}}
   </div>

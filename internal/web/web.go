@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/furryfoxcorp/calshare/internal/account"
 	"github.com/furryfoxcorp/calshare/internal/audit"
 	"github.com/furryfoxcorp/calshare/internal/oidc"
 	"github.com/furryfoxcorp/calshare/internal/scheduling"
@@ -29,6 +30,7 @@ type Server struct {
 	auth        *oidc.Authenticator // may be nil if OIDC is not yet reachable
 	audit       *audit.Logger
 	sched       *scheduling.Scheduler
+	acct        *account.Service
 	dev         *devLogin
 	dataKey     []byte
 	externalURL string
@@ -79,6 +81,7 @@ func NewServer(db *storage.DB, sessions *oidc.Manager, auth *oidc.Authenticator,
 		auth:        auth,
 		audit:       audlog,
 		sched:       sched,
+		acct:        account.New(db, sched, nil),
 		dataKey:     dataKey,
 		externalURL: externalURL,
 		pages:       pages,
@@ -86,6 +89,11 @@ func NewServer(db *storage.DB, sessions *oidc.Manager, auth *oidc.Authenticator,
 		partials:    template.Must(template.New("").Funcs(funcs).ParseFS(tmplFS, "templates/partials.html")),
 	}
 }
+
+// accounts returns the account service used by the admin lifecycle handlers.
+// It is built with the real scheduler (unlike the CLI, which passes nil) so a
+// web purge sends CANCELs for the target's organized events.
+func (s *Server) accounts() *account.Service { return s.acct }
 
 // SetTrustProxy controls whether X-Forwarded-For is honored when recording the
 // client IP for audit events. Enable it only when the server sits behind a
@@ -147,6 +155,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 	app.HandleFunc("POST /tokens/{id}/revoke", s.handleRevokeToken)
 	app.HandleFunc("POST /genpw", s.handleGenPassword)
 	app.HandleFunc("GET /admin", s.handleAdmin)
+	app.HandleFunc("POST /admin/users/deactivate", s.handleDeactivateUser)
+	app.HandleFunc("POST /admin/users/restore", s.handleRestoreUser)
+	app.HandleFunc("POST /admin/users/purge", s.handlePurgeUser)
 
 	mux.Handle("/", s.sessions.RequireUser(app))
 }
