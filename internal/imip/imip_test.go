@@ -2,9 +2,9 @@ package imip
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"

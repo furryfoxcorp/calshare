@@ -33,6 +33,29 @@ func TestUpsertUserOnLogin(t *testing.T) {
 	}
 }
 
+func TestUpsertUserOnLoginDuplicateEmailDifferentSub(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	if _, err := db.UpsertUserOnLogin(ctx, "sub-a", "shared@example.com", "First"); err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+	// A different subject logging in with an email already held by sub-a must
+	// yield the typed sentinel, not a raw driver constraint error.
+	_, err := db.UpsertUserOnLogin(ctx, "sub-b", "Shared@Example.com", "Second")
+	if !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("err = %v, want ErrEmailTaken", err)
+	}
+	// The original owner is untouched.
+	owner, err := db.UserByEmail(ctx, "shared@example.com")
+	if err != nil {
+		t.Fatalf("UserByEmail: %v", err)
+	}
+	if owner.OIDCSub != "sub-a" {
+		t.Fatalf("email owner changed: %+v", owner)
+	}
+}
+
 func TestUserByEmailCaseInsensitive(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
@@ -97,6 +120,36 @@ func TestAppPasswordMatchAndRevoke(t *testing.T) {
 	}
 	if _, _, err := db.MatchAppPassword(ctx, "dev@example.com", "secret-pass-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("revoked password should not match, got %v", err)
+	}
+}
+
+func TestMatchAppPasswordMissPathsUnchangedResult(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	// Unknown email: still ErrNotFound (now with a dummy bcrypt compare for
+	// timing parity, but the observable result is unchanged).
+	if _, _, err := db.MatchAppPassword(ctx, "ghost@example.com", "whatever"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown email: err = %v, want ErrNotFound", err)
+	}
+
+	// Known user with no app passwords: also ErrNotFound.
+	if _, err := db.UpsertUserOnLogin(ctx, "sub-nopw", "nopw@example.com", "NoPW"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.MatchAppPassword(ctx, "nopw@example.com", "whatever"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("no passwords: err = %v, want ErrNotFound", err)
+	}
+
+	// Correct credential still authenticates.
+	u, _ := db.UpsertUserOnLogin(ctx, "sub-haspw", "haspw@example.com", "HasPW")
+	id, _ := db.CreateAppPassword(ctx, u.ID, "Laptop", "correct-horse")
+	gotUser, gotPw, err := db.MatchAppPassword(ctx, "haspw@example.com", "correct-horse")
+	if err != nil {
+		t.Fatalf("valid match: %v", err)
+	}
+	if gotUser.ID != u.ID || gotPw.ID != id {
+		t.Fatalf("wrong match: user %d pw %d", gotUser.ID, gotPw.ID)
 	}
 }
 

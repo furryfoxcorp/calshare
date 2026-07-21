@@ -13,6 +13,11 @@ import (
 	"github.com/furryfoxcorp/calshare/internal/storage"
 )
 
+// maxReportBodySize caps the REPORT request body we buffer before dispatching.
+// It matches the deploy nginx client_max_body_size (10m) so a body nginx would
+// have accepted is not silently truncated here; over-size bodies get a 413.
+const maxReportBodySize = 10 << 20 // 10 MiB
+
 // intercept handles the REPORT types go-webdav does not implement
 // (free-busy-query and principal-property-search) and delegates everything
 // else to the wrapped handler.
@@ -28,9 +33,18 @@ func (s *Server) intercept(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		// Read the REPORT body with a hard cap. A large calendar-multiget or a
+		// calendar-query with many EXDATEs can legitimately exceed 1 MiB, so the
+		// cap matches the deploy nginx client_max_body_size (10m). We read one
+		// byte past the limit to detect an over-size body and reject it with an
+		// explicit 413 rather than silently truncating it to invalid XML.
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxReportBodySize+1))
 		if err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if len(body) > maxReportBodySize {
+			http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
 			return
 		}
 		root := reportRoot(body)
@@ -75,8 +89,6 @@ func (s *Server) handlePrincipalPropfind(w http.ResponseWriter, r *http.Request)
 
 	principal := s.backend.principalPath(user.Email)
 	home := s.backend.homeSetPath(user.Email)
-	inbox := principal + "inbox/"
-	outbox := principal + "outbox/"
 
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
@@ -89,8 +101,9 @@ func (s *Server) handlePrincipalPropfind(w http.ResponseWriter, r *http.Request)
 	fmt.Fprintf(&b, "        <C:calendar-home-set><D:href>%s</D:href></C:calendar-home-set>\n", xmlEscape(home))
 	fmt.Fprintf(&b, "        <C:calendar-user-address-set>\n          <D:href>mailto:%s</D:href>\n          <D:href>%s</D:href>\n        </C:calendar-user-address-set>\n", xmlEscape(user.Email), xmlEscape(principal))
 	b.WriteString("        <C:calendar-user-type>INDIVIDUAL</C:calendar-user-type>\n")
-	fmt.Fprintf(&b, "        <C:schedule-inbox-URL><D:href>%s</D:href></C:schedule-inbox-URL>\n", xmlEscape(inbox))
-	fmt.Fprintf(&b, "        <C:schedule-outbox-URL><D:href>%s</D:href></C:schedule-outbox-URL>\n", xmlEscape(outbox))
+	// Scheduling over CalDAV (inbox/outbox collections) is not implemented, so
+	// we deliberately do not advertise C:schedule-inbox-URL / schedule-outbox-URL;
+	// advertising dead endpoints makes clients POST to a collection that 404s.
 	fmt.Fprintf(&b, "        <CS:email-address-set><CS:email-address>%s</CS:email-address></CS:email-address-set>\n", xmlEscape(user.Email))
 	b.WriteString("      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n")
 	b.WriteString("</D:multistatus>\n")
@@ -160,11 +173,16 @@ func (s *Server) handleFreeBusy(w http.ResponseWriter, r *http.Request, body []b
 		if obj.Transparent() || obj.Cancelled() {
 			continue
 		}
-		// Private events only count as busy for the owner.
-		if obj.Private() && level != storage.AccessOwner {
+		// A PRIVATE event is hidden from non-owners entirely; a CONFIDENTIAL
+		// event still contributes its busy time (only the details are private),
+		// which is exactly what a free/busy period conveys.
+		if obj.Class() == "PRIVATE" && level != storage.AccessOwner {
 			continue
 		}
-		occ, err := obj.Occurrences(window)
+		// Report every occurrence that OVERLAPS the window, not just those whose
+		// start falls inside it, so an event that begins before the window but
+		// runs into it is still reported busy (RFC 4791 §7.10).
+		occ, err := obj.OccurrencesOverlapping(window)
 		if err != nil {
 			continue
 		}

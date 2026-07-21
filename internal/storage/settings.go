@@ -37,23 +37,35 @@ func (db *DB) persistedKey(ctx context.Context, column string, override []byte) 
 		return override, nil
 	}
 
-	var stored []byte
-	err := db.QueryRowContext(ctx,
-		fmt.Sprintf("SELECT %s FROM settings WHERE id = 1", column)).Scan(&stored)
-	if err != nil && err != sql.ErrNoRows {
-		return nil, err
-	}
-	if len(stored) > 0 {
-		return stored, nil
-	}
-
+	// Generate-and-persist must be atomic: two racing callers must converge on a
+	// single key, otherwise the loser keeps an unpersisted key in memory and
+	// signs sessions / encrypts data with a key nothing else can reproduce. Do
+	// the fill inside a transaction, writing only WHERE the column IS NULL (so a
+	// concurrent committed writer wins), then re-read the committed value so
+	// every caller returns the same persisted key.
 	fresh := make([]byte, keyLen)
 	if _, err := rand.Read(fresh); err != nil {
 		return nil, err
 	}
-	if _, err := db.ExecContext(ctx,
-		fmt.Sprintf("UPDATE settings SET %s = ? WHERE id = 1", column), fresh); err != nil {
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		return nil, err
 	}
-	return fresh, nil
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx,
+		fmt.Sprintf("UPDATE settings SET %s = ? WHERE id = 1 AND %s IS NULL", column, column), fresh); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	var stored []byte
+	if err := db.QueryRowContext(ctx,
+		fmt.Sprintf("SELECT %s FROM settings WHERE id = 1", column)).Scan(&stored); err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	return stored, nil
 }

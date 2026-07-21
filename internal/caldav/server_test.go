@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -77,6 +78,20 @@ func body(t *testing.T, res *http.Response) string {
 func eventICS(uid string) string {
 	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nBEGIN:VEVENT\r\nUID:" + uid +
 		"\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+// classifiedICS builds an event with a CLASS and secret detail fields, used to
+// verify privacy redaction. class may be "" (public), "PRIVATE", or
+// "CONFIDENTIAL".
+func classifiedICS(uid, class string) string {
+	classLine := ""
+	if class != "" {
+		classLine = "CLASS:" + class + "\r\n"
+	}
+	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nBEGIN:VEVENT\r\nUID:" + uid +
+		"\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\n" +
+		classLine +
+		"SUMMARY:SUMMARY-" + uid + "\r\nDESCRIPTION:DESC-" + uid + "\r\nLOCATION:LOC-" + uid + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 }
 
 func TestUnauthenticated(t *testing.T) {
@@ -161,6 +176,40 @@ func TestIfNoneMatchConflict(t *testing.T) {
 	}
 }
 
+func TestIfMatchPut(t *testing.T) {
+	f := newFixture(t)
+	objPath := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/ifm.ics"
+
+	put := f.do(t, "PUT", objPath, eventICS("ifm"), map[string]string{"Content-Type": "text/calendar"})
+	if put.StatusCode != http.StatusCreated && put.StatusCode != http.StatusNoContent {
+		t.Fatalf("initial PUT = %d", put.StatusCode)
+	}
+	get := f.do(t, "GET", objPath, "", nil)
+	etag := get.Header.Get("ETag")
+	body(t, get)
+	if etag == "" {
+		t.Fatal("no ETag to condition on")
+	}
+
+	// Stale ETag must be rejected with 412 (atomic compare-and-swap).
+	stale := f.do(t, "PUT", objPath, eventICS("ifm"), map[string]string{
+		"Content-Type": "text/calendar",
+		"If-Match":     `"stale-etag"`,
+	})
+	if stale.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("stale If-Match PUT = %d, want 412", stale.StatusCode)
+	}
+
+	// Current ETag succeeds.
+	ok := f.do(t, "PUT", objPath, eventICS("ifm"), map[string]string{
+		"Content-Type": "text/calendar",
+		"If-Match":     etag,
+	})
+	if ok.StatusCode != http.StatusCreated && ok.StatusCode != http.StatusNoContent {
+		t.Fatalf("matching If-Match PUT = %d, want 201/204, body=%s", ok.StatusCode, body(t, ok))
+	}
+}
+
 func TestCalendarQueryReport(t *testing.T) {
 	f := newFixture(t)
 	objPath := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/ev3.ics"
@@ -233,6 +282,91 @@ func TestSharedCalendarReadVsWrite(t *testing.T) {
 	}
 }
 
+func TestReadOnlyShareRedactsByClass(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	grantee, _ := f.db.UpsertUserOnLogin(ctx, "g", "zoe@example.com", "Zoe")
+	const granteePass = "zoe-device-000000"
+	f.db.CreateAppPassword(ctx, grantee.ID, "Zoe Mac", granteePass)
+
+	base := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/"
+	f.do(t, "PUT", base+"pub.ics", classifiedICS("pub", ""), map[string]string{"Content-Type": "text/calendar"})
+	f.do(t, "PUT", base+"priv.ics", classifiedICS("priv", "PRIVATE"), map[string]string{"Content-Type": "text/calendar"})
+	f.do(t, "PUT", base+"conf.ics", classifiedICS("conf", "CONFIDENTIAL"), map[string]string{"Content-Type": "text/calendar"})
+
+	f.db.GrantCalendarAccess(ctx, f.cal.ID, grantee.ID, storage.AccessRead)
+
+	asGrantee := func(method, path string) *http.Response {
+		req := httptest.NewRequest(method, path, nil)
+		req.SetBasicAuth("zoe@example.com", granteePass)
+		w := httptest.NewRecorder()
+		f.srv.Handler().ServeHTTP(w, req)
+		return w.Result()
+	}
+
+	// PRIVATE: hidden entirely (404).
+	if res := asGrantee("GET", base+"priv.ics"); res.StatusCode != http.StatusNotFound {
+		t.Errorf("read-only GET of PRIVATE event = %d, want 404", res.StatusCode)
+	}
+
+	// CONFIDENTIAL: visible but reduced to a busy block, no detail leaks.
+	res := asGrantee("GET", base+"conf.ics")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("read-only GET of CONFIDENTIAL event = %d, want 200", res.StatusCode)
+	}
+	got := body(t, res)
+	for _, secret := range []string{"SUMMARY-conf", "DESC-conf", "LOC-conf"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("CONFIDENTIAL redaction leaked %q:\n%s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "20260105T090000Z") {
+		t.Errorf("CONFIDENTIAL busy block lost its time:\n%s", got)
+	}
+	if !strings.Contains(got, "Busy") {
+		t.Errorf("CONFIDENTIAL busy block missing generic SUMMARY:\n%s", got)
+	}
+
+	// PUBLIC: full detail passes through to a read-only sharee.
+	res = asGrantee("GET", base+"pub.ics")
+	if pub := body(t, res); !strings.Contains(pub, "SUMMARY-pub") {
+		t.Errorf("public event detail was redacted for a read-only sharee:\n%s", pub)
+	}
+
+	// A calendar-query REPORT must not enumerate the PRIVATE event and must not
+	// leak CONFIDENTIAL detail.
+	report := `<?xml version="1.0"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><d:getetag/><c:calendar-data/></d:prop>
+  <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/></c:comp-filter></c:filter>
+</c:calendar-query>`
+	qreq := httptest.NewRequest("REPORT", base, strings.NewReader(report))
+	qreq.SetBasicAuth("zoe@example.com", granteePass)
+	qreq.Header.Set("Depth", "1")
+	qreq.Header.Set("Content-Type", "application/xml")
+	qw := httptest.NewRecorder()
+	f.srv.Handler().ServeHTTP(qw, qreq)
+	list := body(t, qw.Result())
+	if strings.Contains(list, "priv.ics") {
+		t.Errorf("calendar-query exposed a PRIVATE event to a read-only sharee:\n%s", list)
+	}
+	// Detail from the private and confidential events must not appear; the
+	// public event's own detail legitimately does.
+	for _, secret := range []string{"SUMMARY-priv", "DESC-priv", "LOC-priv", "SUMMARY-conf", "DESC-conf", "LOC-conf"} {
+		if strings.Contains(list, secret) {
+			t.Errorf("calendar-query leaked %q to a read-only sharee:\n%s", secret, list)
+		}
+	}
+
+	// The owner still sees everything unredacted.
+	if res := f.do(t, "GET", base+"priv.ics", "", nil); res.StatusCode != http.StatusOK {
+		t.Errorf("owner GET of own PRIVATE event = %d, want 200", res.StatusCode)
+	}
+	if owner := body(t, f.do(t, "GET", base+"conf.ics", "", nil)); !strings.Contains(owner, "SUMMARY-conf") {
+		t.Errorf("owner's own CONFIDENTIAL event was redacted:\n%s", owner)
+	}
+}
+
 func TestFreeBusyQuery(t *testing.T) {
 	f := newFixture(t)
 	objPath := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/fb.ics"
@@ -286,14 +420,123 @@ func TestPrincipalPropfindHasSchedulingProps(t *testing.T) {
 	for _, want := range []string{
 		"calendar-home-set",
 		"/dav/" + testEmail + "/calendars/",
-		"schedule-inbox-URL",
-		"schedule-outbox-URL",
 		"mailto:" + testEmail,
 		"INDIVIDUAL",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("principal propfind missing %q:\n%s", want, got)
 		}
+	}
+	// Scheduling over CalDAV is not implemented, and the inbox/outbox
+	// collections 404, so the principal must NOT advertise them.
+	for _, dead := range []string{"schedule-inbox-URL", "schedule-outbox-URL"} {
+		if strings.Contains(got, dead) {
+			t.Errorf("principal propfind still advertises unimplemented %q:\n%s", dead, got)
+		}
+	}
+}
+
+// TestFreeBusyOverlapAndAllDay covers RFC 4791 §7.10: an event that starts
+// before the window but overlaps it must be reported busy (clamped), and a
+// single-day all-day event (VALUE=DATE DTSTART, no DTEND) counts as a full day.
+func TestFreeBusyOverlapAndAllDay(t *testing.T) {
+	f := newFixture(t)
+
+	// Event straddling the window boundary: 2025-12-31T23:00Z–2026-01-01T01:00Z.
+	overlap := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nBEGIN:VEVENT\r\nUID:overlap\r\n" +
+		"DTSTAMP:20251231T000000Z\r\nDTSTART:20251231T230000Z\r\nDTEND:20260101T010000Z\r\nSUMMARY:NYE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	f.do(t, "PUT", "/dav/"+testEmail+"/calendars/"+f.cal.Slug+"/overlap.ics", overlap, map[string]string{"Content-Type": "text/calendar"})
+
+	// All-day single-day event: VALUE=DATE DTSTART, no DTEND, on 2026-01-15.
+	allday := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nBEGIN:VEVENT\r\nUID:allday\r\n" +
+		"DTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260115\r\nSUMMARY:Holiday\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	f.do(t, "PUT", "/dav/"+testEmail+"/calendars/"+f.cal.Slug+"/allday.ics", allday, map[string]string{"Content-Type": "text/calendar"})
+
+	report := `<?xml version="1.0"?>
+<C:free-busy-query xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <C:time-range start="20260101T000000Z" end="20260201T000000Z"/>
+</C:free-busy-query>`
+	res := f.do(t, "REPORT", "/dav/"+testEmail+"/calendars/"+f.cal.Slug+"/", report, map[string]string{"Content-Type": "application/xml"})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	got := body(t, res)
+	// Overlapping event is clamped to the window start (00:00Z), not dropped.
+	if !strings.Contains(got, "FREEBUSY;FBTYPE=BUSY:20260101T000000Z/20260101T010000Z") {
+		t.Errorf("overlapping busy period missing/unclamped:\n%s", got)
+	}
+	// All-day event spans a full 24h day.
+	if !strings.Contains(got, "FREEBUSY;FBTYPE=BUSY:20260115T000000Z/20260116T000000Z") {
+		t.Errorf("all-day busy period missing:\n%s", got)
+	}
+}
+
+// TestObjectPathHrefRoundTrips checks that hrefs for principals/objects with a
+// space, apostrophe, and non-ASCII character are emitted with exactly one round
+// of percent-encoding (no doubled %25) and decode back to the original values.
+func TestObjectPathHrefRoundTrips(t *testing.T) {
+	b := NewBackend(nil, "/dav", nil)
+	const email = "o'brien@café.com"
+	const slug = "home"
+	const name = "my event.ics"
+
+	raw := b.objectPath(email, slug, name)
+	// Emit the href the way go-webdav does: store the path in a url.URL and
+	// stringify it (a single round of escaping).
+	href := (&url.URL{Path: raw}).String()
+
+	if strings.Contains(href, "%25") {
+		t.Errorf("href is double-encoded (contains %%25): %s", href)
+	}
+
+	// The net/http server decodes %XX before parsePath sees r.URL.Path.
+	u, err := url.Parse(href)
+	if err != nil {
+		t.Fatalf("emitted href does not parse: %v", err)
+	}
+	p := b.parsePath(u.Path)
+	if p.email != email {
+		t.Errorf("email round-trip: got %q, want %q", p.email, email)
+	}
+	if p.slug != slug {
+		t.Errorf("slug round-trip: got %q, want %q", p.slug, slug)
+	}
+	if p.object != name {
+		t.Errorf("object round-trip: got %q, want %q", p.object, name)
+	}
+}
+
+// TestReportBodyTooLargeReturns413 checks that an over-limit REPORT body yields
+// an explicit 413 rather than being silently truncated to invalid XML, and that
+// an under-limit large body is passed through and processed.
+func TestReportBodyTooLargeReturns413(t *testing.T) {
+	f := newFixture(t)
+	calPath := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/"
+
+	// Build a valid calendar-query padded with a comment so it exceeds the cap.
+	head := `<?xml version="1.0"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><d:getetag/></d:prop>
+  <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/></c:comp-filter></c:filter>
+`
+	over := head + "<!-- " + strings.Repeat("x", maxReportBodySize+1024) + " -->\n</c:calendar-query>"
+	res := f.do(t, "REPORT", calPath, over, map[string]string{"Depth": "1", "Content-Type": "application/xml"})
+	if res.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-limit REPORT = %d, want 413", res.StatusCode)
+	}
+
+	// A large-but-under-limit body must be processed normally (207), not rejected.
+	f.do(t, "PUT", calPath+"big.ics", eventICS("big"), map[string]string{"Content-Type": "text/calendar"})
+	under := head + "<!-- " + strings.Repeat("y", 512*1024) + " -->\n</c:calendar-query>"
+	if len(under) >= maxReportBodySize {
+		t.Fatalf("under-limit fixture is not actually under the limit")
+	}
+	res2 := f.do(t, "REPORT", calPath, under, map[string]string{"Depth": "1", "Content-Type": "application/xml"})
+	if res2.StatusCode != http.StatusMultiStatus {
+		t.Fatalf("under-limit REPORT = %d, want 207", res2.StatusCode)
+	}
+	if got := body(t, res2); !strings.Contains(got, "big.ics") {
+		t.Errorf("under-limit REPORT did not process the body:\n%s", got)
 	}
 }
 

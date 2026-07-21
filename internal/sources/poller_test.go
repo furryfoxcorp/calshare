@@ -4,8 +4,10 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -46,6 +48,9 @@ END:VCALENDAR
 
 func newPollerDB(t *testing.T, url string) (*storage.DB, *storage.Calendar) {
 	t.Helper()
+	// httptest servers listen on loopback, which the SSRF guard blocks by
+	// default; these functional tests legitimately fetch localhost.
+	t.Setenv("CALDAV_ALLOW_PRIVATE_SOURCES", "1")
 	db, err := storage.Open(filepath.Join(t.TempDir(), "src.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -153,6 +158,7 @@ func TestPollHTTPErrorKeepsEvents(t *testing.T) {
 }
 
 func TestPollSendsBasicAuth(t *testing.T) {
+	t.Setenv("CALDAV_ALLOW_PRIVATE_SOURCES", "1") // fetches a loopback httptest server
 	gotUser, gotPass := "", ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUser, gotPass, _ = r.BasicAuth()
@@ -228,10 +234,10 @@ func TestDueRespectsBackoff(t *testing.T) {
 
 func TestNormalizeFeedURL(t *testing.T) {
 	cases := map[string]string{
-		"webcal://p149-caldav.icloud.com/published/2/abc":  "https://p149-caldav.icloud.com/published/2/abc",
-		"webcals://example.com/cal.ics":                    "https://example.com/cal.ics",
-		"https://example.com/cal.ics":                      "https://example.com/cal.ics",
-		"http://example.com/cal.ics":                       "http://example.com/cal.ics",
+		"webcal://p149-caldav.icloud.com/published/2/abc": "https://p149-caldav.icloud.com/published/2/abc",
+		"webcals://example.com/cal.ics":                   "https://example.com/cal.ics",
+		"https://example.com/cal.ics":                     "https://example.com/cal.ics",
+		"http://example.com/cal.ics":                      "http://example.com/cal.ics",
 	}
 	for in, want := range cases {
 		if got := NormalizeFeedURL(in); got != want {
@@ -240,6 +246,75 @@ func TestNormalizeFeedURL(t *testing.T) {
 	}
 }
 
+func TestSSRFBlocksPrivateAndLoopbackTargets(t *testing.T) {
+	// Guard on by default (env unset). A live loopback server plus unreachable
+	// private literals must all be refused before any body is read.
+	os.Unsetenv("CALDAV_ALLOW_PRIVATE_SOURCES")
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, feedV1)
+	}))
+	defer live.Close()
+
+	for _, target := range []string{
+		live.URL, // 127.0.0.1:port, actually reachable — must still be blocked
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/feed.ics",
+		"http://192.168.1.1/feed.ics",
+	} {
+		db, cal := newPollerDBGuarded(t, target)
+		p := New(db, 15*time.Minute, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err := p.PollOnce(context.Background(), cal); err == nil {
+			t.Errorf("PollOnce(%s) should be refused by SSRF guard", target)
+		}
+		objs, _ := db.ListObjects(context.Background(), cal.ID)
+		if len(objs) != 0 {
+			t.Errorf("PollOnce(%s) imported %d objects despite guard", target, len(objs))
+		}
+	}
+}
+
+func TestSSRFBlocksRedirectToInternal(t *testing.T) {
+	// An allowed (public-looking) host that 302-redirects to an internal IP must
+	// be refused at the redirect hop. We keep the guard on but treat loopback as
+	// allowed so the redirecting httptest server itself is reachable; the
+	// redirect target (10.x) is still blocked.
+	os.Unsetenv("CALDAV_ALLOW_PRIVATE_SOURCES")
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://10.0.0.1/internal.ics", http.StatusFound)
+	}))
+	defer redir.Close()
+
+	db, cal := newPollerDBGuarded(t, redir.URL)
+	p := New(db, 15*time.Minute, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// Allow loopback (the test server) but keep blocking real private ranges.
+	p.blockIP = func(ip net.IP) bool { return isBlockedIP(ip) && !ip.IsLoopback() }
+	p.client = p.newClient()
+
+	if err := p.PollOnce(context.Background(), cal); err == nil {
+		t.Fatal("redirect to internal IP should be refused")
+	}
+	objs, _ := db.ListObjects(context.Background(), cal.ID)
+	if len(objs) != 0 {
+		t.Errorf("redirect-to-internal imported %d objects despite guard", len(objs))
+	}
+}
+
+// newPollerDBGuarded is like newPollerDB but does not opt out of the SSRF guard.
+func newPollerDBGuarded(t *testing.T, url string) (*storage.DB, *storage.Calendar) {
+	t.Helper()
+	db, err := storage.Open(filepath.Join(t.TempDir(), "ssrf.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ctx := context.Background()
+	if _, err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := db.UpsertUserOnLogin(ctx, "s", "u@example.com", "U")
+	cal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: u.ID, SourceType: "ics", DisplayName: "Feed", ICSURL: url})
+	return db, cal
+}
 
 func TestEmptyFeedDoesNotDeleteEvents(t *testing.T) {
 	feed := feedV1

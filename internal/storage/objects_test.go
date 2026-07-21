@@ -7,6 +7,43 @@ import (
 	"testing"
 )
 
+func TestObjectByUIDForOrganizer(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	// Two users each store a copy of the same UID; the organizer is "org".
+	org, _ := db.UpsertUserOnLogin(ctx, "org", "org@example.com", "Org")
+	att, _ := db.UpsertUserOnLogin(ctx, "att", "att@example.com", "Att")
+	attCal, _ := db.CreateCalendar(ctx, &Calendar{UserID: att.ID, DisplayName: "Att"})
+	orgCal, _ := db.CreateCalendar(ctx, &Calendar{UserID: org.ID, DisplayName: "Org"})
+
+	blob := []byte(fmt.Sprintf(ev, "shared-uid"))
+	// Attendee's copy is stored first, so it has the lower id.
+	if _, err := db.PutObject(ctx, attCal.ID, "a.ics", blob); err != nil {
+		t.Fatal(err)
+	}
+	orgObj, err := db.PutObject(ctx, orgCal.ID, "o.ics", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ObjectByUIDAny returns the lowest id (the attendee's copy) — the bug.
+	if any, _ := db.ObjectByUIDAny(ctx, "shared-uid"); any.ID == orgObj.ID {
+		t.Fatal("test precondition: expected the attendee copy to have the lower id")
+	}
+	// The organizer-scoped lookup returns the organizer's copy.
+	got, err := db.ObjectByUIDForOrganizer(ctx, "shared-uid", "ORG@example.com")
+	if err != nil {
+		t.Fatalf("ObjectByUIDForOrganizer: %v", err)
+	}
+	if got.ID != orgObj.ID {
+		t.Errorf("matched object id %d, want organizer's copy %d", got.ID, orgObj.ID)
+	}
+	// A non-local organizer yields no match.
+	if _, err := db.ObjectByUIDForOrganizer(ctx, "shared-uid", "stranger@elsewhere.test"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound for a non-local organizer", err)
+	}
+}
+
 func TestPutObjectInsertAndDenormalize(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
@@ -84,6 +121,68 @@ func TestPutObjectComponentSwapRejected(t *testing.T) {
 	_, err := db.PutObject(ctx, cal.ID, "x.ics", []byte(todo))
 	if !errors.Is(err, ErrComponentSwap) {
 		t.Fatalf("err = %v, want ErrComponentSwap", err)
+	}
+}
+
+func TestPutObjectRejectsUIDChangeAtSameHref(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	u := testUser(t, db)
+	cal, _ := db.CreateCalendar(ctx, &Calendar{UserID: u.ID, DisplayName: "Home"})
+
+	if _, err := db.PutObject(ctx, cal.ID, "e.ics", []byte(fmt.Sprintf(ev, "uid-one"))); err != nil {
+		t.Fatalf("initial put: %v", err)
+	}
+	// Overwriting the same href with a body carrying a different UID must be
+	// rejected, not silently rewrite the uid column.
+	_, err := db.PutObject(ctx, cal.ID, "e.ics", []byte(fmt.Sprintf(ev, "uid-two")))
+	if !errors.Is(err, ErrUIDChanged) {
+		t.Fatalf("err = %v, want ErrUIDChanged", err)
+	}
+	got, err := db.ObjectByHref(ctx, cal.ID, "e.ics")
+	if err != nil {
+		t.Fatalf("ObjectByHref: %v", err)
+	}
+	if got.UID != "uid-one" {
+		t.Fatalf("UID = %q, want uid-one (unchanged)", got.UID)
+	}
+}
+
+func TestPutObjectIfMatch(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	u := testUser(t, db)
+	cal, _ := db.CreateCalendar(ctx, &Calendar{UserID: u.ID, DisplayName: "Home"})
+
+	orig, err := db.PutObject(ctx, cal.ID, "m.ics", []byte(fmt.Sprintf(ev, "m")))
+	if err != nil {
+		t.Fatalf("initial put: %v", err)
+	}
+
+	body2 := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:m\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T110000Z\r\nSUMMARY:Second\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+	// A stale expected ETag must fail the precondition and write nothing.
+	if _, err := db.PutObjectIfMatch(ctx, cal.ID, "m.ics", []byte(body2), "stale-etag"); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("stale etag: err = %v, want ErrPreconditionFailed", err)
+	}
+	unchanged, _ := db.ObjectByHref(ctx, cal.ID, "m.ics")
+	if unchanged.ETag != orig.ETag {
+		t.Fatalf("object mutated despite failed precondition: %q != %q", unchanged.ETag, orig.ETag)
+	}
+
+	// The correct current ETag succeeds.
+	updated, err := db.PutObjectIfMatch(ctx, cal.ID, "m.ics", []byte(body2), orig.ETag)
+	if err != nil {
+		t.Fatalf("matching etag: %v", err)
+	}
+	if updated.ETag == orig.ETag {
+		t.Fatal("etag did not change after successful update")
+	}
+
+	// A second write with the now-stale original ETag (the lost-update race)
+	// must be rejected.
+	if _, err := db.PutObjectIfMatch(ctx, cal.ID, "m.ics", []byte(body2), orig.ETag); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("lost-update: err = %v, want ErrPreconditionFailed", err)
 	}
 }
 

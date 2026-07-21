@@ -152,6 +152,41 @@ func TestRespondLocalDeliversReply(t *testing.T) {
 	}
 }
 
+// TestOnPutPreservesAcceptedPartstat proves a re-PUT (organizer edit or
+// "resend invite") does not reset an attendee's already-recorded PARTSTAT.
+func TestOnPutPreservesAcceptedPartstat(t *testing.T) {
+	db := newDB(t)
+	ctx := context.Background()
+	owner, _ := db.UpsertUserOnLogin(ctx, "owner", "owner@example.com", "Owner")
+	db.UpsertUserOnLogin(ctx, "zoe", "zoe@example.com", "Zoe")
+	cal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: owner.ID, DisplayName: "Home"})
+	obj, _ := db.PutObject(ctx, cal.ID, "meet.ics", []byte(inviteEvent))
+
+	if _, err := New(db).OnPut(ctx, obj, owner); err != nil {
+		t.Fatal(err)
+	}
+	// Zoe accepts.
+	if err := db.UpdateAttendeePartstat(ctx, obj.ID, "zoe@example.com", "ACCEPTED", "2.0"); err != nil {
+		t.Fatal(err)
+	}
+	// Organizer re-PUTs the same event.
+	reloaded, _ := db.ObjectByHref(ctx, cal.ID, "meet.ics")
+	if _, err := New(db).OnPut(ctx, reloaded, owner); err != nil {
+		t.Fatal(err)
+	}
+
+	states, _ := db.AttendeesForObject(ctx, obj.ID)
+	zoe := ""
+	for _, s := range states {
+		if s.Email == "zoe@example.com" {
+			zoe = s.Partstat
+		}
+	}
+	if zoe != "ACCEPTED" {
+		t.Fatalf("zoe partstat = %q after re-PUT, want ACCEPTED (must not reset)", zoe)
+	}
+}
+
 func contains(h, n string) bool {
 	for i := 0; i+len(n) <= len(h); i++ {
 		if h[i:i+len(n)] == n {

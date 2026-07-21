@@ -46,3 +46,20 @@ func Open(path string) (*DB, error) {
 func nowUTC() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }
+
+// tsLayout is a fixed-width, lexicographically-sortable RFC3339 timestamp with
+// exactly nine fractional-second digits. Unlike time.RFC3339Nano (which drops
+// trailing-zero fractions and so produces variable-width strings that sort
+// incorrectly, e.g. "...00Z" > "...00.9Z"), fixed-width strings sort in
+// chronological order, which is required for the timestamp columns that are
+// range-compared directly in SQL (sessions.expires_at, oidc_flows.expires_at,
+// imip_outbound_queue.next_attempt_at). time.Parse(time.RFC3339Nano, ...) still
+// reads these values, so parseTime and existing variable-width rows keep
+// working.
+const tsLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
+// fmtTS renders t in the fixed-width, sortable layout used for range-compared
+// timestamp columns.
+func fmtTS(t time.Time) string {
+	return t.UTC().Format(tsLayout)
+}

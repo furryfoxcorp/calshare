@@ -1,6 +1,8 @@
 package views
 
 import (
+	"strings"
+
 	goical "github.com/emersion/go-ical"
 
 	"github.com/furryfoxcorp/calshare/internal/ical"
@@ -61,23 +63,21 @@ func filterSeries(comps []*goical.Component, rules map[string]Rule, s Spec) []*g
 		var out []*goical.Component
 		for _, c := range comps {
 			if !dropByFlags(c, s) {
-				out = append(out, filterEvent(c, rules, s.busyLabel()))
+				out = append(out, filterEvent(c, rulesFor(c, rules), s.busyLabel()))
 			}
 		}
 		return out
 	}
 
-	masterTZID := tzidOf(master, "DTSTART")
-
 	if !dropByFlags(master, s) {
 		// Master is included. Keep it; reconcile overrides.
-		kept := filterEvent(master, rules, s.busyLabel())
+		kept := filterEvent(master, rulesFor(master, rules), s.busyLabel())
 		var out []*goical.Component
 		for _, ov := range overrides {
 			if dropByFlags(ov, s) {
-				addExdate(kept, ov, masterTZID) // hide this instance
+				addExdate(kept, ov) // hide this instance
 			} else {
-				out = append(out, filterEvent(ov, rules, s.busyLabel()))
+				out = append(out, filterEvent(ov, rulesFor(ov, rules), s.busyLabel()))
 			}
 		}
 		return append([]*goical.Component{kept}, out...)
@@ -89,7 +89,7 @@ func filterSeries(comps []*goical.Component, rules map[string]Rule, s Spec) []*g
 		if dropByFlags(ov, s) {
 			continue
 		}
-		promoted := filterEvent(ov, rules, s.busyLabel())
+		promoted := filterEvent(ov, rulesFor(ov, rules), s.busyLabel())
 		rid := propValue(ov, "RECURRENCE-ID")
 		delete(promoted.Props, "RECURRENCE-ID")
 		delete(promoted.Props, "RRULE")
@@ -100,24 +100,30 @@ func filterSeries(comps []*goical.Component, rules map[string]Rule, s Spec) []*g
 	return out
 }
 
-// tzidOf returns the TZID parameter of a property, if any.
-func tzidOf(c *goical.Component, prop string) string {
-	if p := c.Props.Get(prop); p != nil && p.Params != nil {
-		return p.Params.Get("TZID")
-	}
-	return ""
-}
-
-// addExdate appends an EXDATE to the master for the override's RECURRENCE-ID,
-// matching the master DTSTART's TZID (the most common published-feed bug).
-func addExdate(master, override *goical.Component, masterTZID string) {
+// addExdate appends an EXDATE to the master that excludes the occurrence named
+// by the override's RECURRENCE-ID. An RRULE-expanding client matches EXDATE to
+// occurrences by absolute instant, so the EXDATE must denote the SAME instant
+// as the RECURRENCE-ID: we copy the RECURRENCE-ID's own value together with its
+// own value-type parameters (TZID or VALUE=DATE). Stamping the master's TZID
+// onto a UTC ("...Z") RECURRENCE-ID would emit a malformed value that names the
+// wrong instant, leaving the excluded (often private) instance still visible.
+func addExdate(master, override *goical.Component) {
 	rid := override.Props.Get("RECURRENCE-ID")
 	if rid == nil {
 		return
 	}
 	ex := goical.Prop{Name: "EXDATE", Value: rid.Value}
-	if masterTZID != "" {
-		ex.Params = goical.Params{"TZID": []string{masterTZID}}
+	// Preserve only the value-type params that define the instant. RANGE and
+	// other RECURRENCE-ID-specific params are not valid on EXDATE.
+	if rid.Params != nil {
+		for _, k := range []string{"TZID", "VALUE"} {
+			if v := rid.Params.Get(k); v != "" {
+				if ex.Params == nil {
+					ex.Params = goical.Params{}
+				}
+				ex.Params[k] = []string{v}
+			}
+		}
 	}
 	master.Props["EXDATE"] = append(master.Props["EXDATE"], ex)
 }
@@ -142,16 +148,29 @@ func propValue(c *goical.Component, name string) string {
 	return ""
 }
 
+// enumValue returns an enumerated property value normalized to upper case, so
+// comparisons against RFC tokens are case-insensitive (lenient clients emit
+// mixed case).
+func enumValue(c *goical.Component, name string) string {
+	return strings.ToUpper(strings.TrimSpace(propValue(c, name)))
+}
+
+// confidential reports whether an event is CLASS:CONFIDENTIAL, which (per RFC
+// 5545 3.8.1.3) may expose its time but never its details.
+func confidential(c *goical.Component) bool {
+	return enumValue(c, "CLASS") == "CONFIDENTIAL"
+}
+
 // dropByFlags reports whether an event should be excluded by the view's
 // include flags.
 func dropByFlags(c *goical.Component, s Spec) bool {
-	switch propValue(c, "CLASS") {
+	switch enumValue(c, "CLASS") {
 	case "PRIVATE", "CONFIDENTIAL":
 		if !s.IncludePrivate {
 			return true
 		}
 	}
-	switch propValue(c, "STATUS") {
+	switch enumValue(c, "STATUS") {
 	case "CANCELLED":
 		if !s.IncludeCancelled {
 			return true
@@ -161,10 +180,20 @@ func dropByFlags(c *goical.Component, s Spec) bool {
 			return true
 		}
 	}
-	if propValue(c, "TRANSP") == "TRANSPARENT" && !s.IncludeTransparent {
+	if enumValue(c, "TRANSP") == "TRANSPARENT" && !s.IncludeTransparent {
 		return true
 	}
 	return false
+}
+
+// rulesFor returns the field rules to apply to one component: a CONFIDENTIAL
+// event is always reduced to time-only (the busy preset), overriding a fuller
+// preset, so its details never leak even when the view includes private events.
+func rulesFor(c *goical.Component, base map[string]Rule) map[string]Rule {
+	if confidential(c) {
+		return PresetRules(PresetBusy)
+	}
+	return base
 }
 
 // structuralProps are the timing and identity properties that define the

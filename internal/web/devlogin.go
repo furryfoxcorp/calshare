@@ -1,6 +1,7 @@
 package web
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 )
@@ -34,7 +35,8 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 	if email == "" {
 		email = s.dev.email
 	}
-	if r.FormValue("password") != s.dev.password || !strings.EqualFold(email, s.dev.email) {
+	passOK := subtle.ConstantTimeCompare([]byte(r.FormValue("password")), []byte(s.dev.password)) == 1
+	if !passOK || !strings.EqualFold(email, s.dev.email) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = s.login.ExecuteTemplate(w, "login.html", struct {
 			Error    string
@@ -57,7 +59,27 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 
 func devName(email string) string {
 	if i := strings.IndexByte(email, '@'); i > 0 {
-		return strings.Title(email[:i])
+		return titleCase(email[:i])
 	}
 	return email
+}
+
+// titleCase upper-cases the first letter of each word (split on '.', '-', '_',
+// and spaces) in an ASCII string. Used only to derive a friendly dev-login
+// display name from an email local part.
+func titleCase(s string) string {
+	b := []byte(s)
+	start := true
+	for i, c := range b {
+		switch c {
+		case '.', '-', '_', ' ':
+			start = true
+		default:
+			if start && c >= 'a' && c <= 'z' {
+				b[i] = c - ('a' - 'A')
+			}
+			start = false
+		}
+	}
+	return string(b)
 }

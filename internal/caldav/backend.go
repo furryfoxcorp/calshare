@@ -21,9 +21,9 @@ const maxResourceSize = 10 << 20 // 10 MiB
 
 // Backend implements caldav.Backend over the project's storage.
 type Backend struct {
-	db    *storage.DB
+	db     *storage.DB
 	prefix string
-	sched *scheduling.Scheduler // may be nil when scheduling is disabled
+	sched  *scheduling.Scheduler // may be nil when scheduling is disabled
 }
 
 // NewBackend builds a CalDAV backend. prefix is the URL prefix the handler is
@@ -76,18 +76,18 @@ func (b *Backend) toCalDAV(email string, c *storage.Calendar) caldav.Calendar {
 }
 
 // resolveCalendar finds the calendar named by a parsed path and confirms the
-// authenticated user may read it (as owner or via an ACL grant). Write
-// enforcement is done separately by requireWrite.
-func (b *Backend) resolveCalendar(ctx context.Context, p parsed) (*storage.User, *storage.Calendar, error) {
-	_, cal, _, err := b.access(ctx, p)
+// authenticated user may read it (as owner or via an ACL grant), returning the
+// viewer's access level. Write enforcement is done separately by requireWrite.
+func (b *Backend) resolveCalendar(ctx context.Context, p parsed) (*storage.User, *storage.Calendar, string, error) {
+	_, cal, level, err := b.access(ctx, p)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	owner, err := b.db.UserByEmail(ctx, p.email)
 	if err != nil {
-		return nil, nil, webdav.NewHTTPError(http.StatusNotFound, err)
+		return nil, nil, "", webdav.NewHTTPError(http.StatusNotFound, err)
 	}
-	return owner, cal, nil
+	return owner, cal, level, nil
 }
 
 // access resolves the calendar and the authenticated user's access level,
@@ -177,7 +177,7 @@ func (b *Backend) ListCalendars(ctx context.Context) ([]caldav.Calendar, error) 
 // GetCalendar returns one calendar by path.
 func (b *Backend) GetCalendar(ctx context.Context, path string) (*caldav.Calendar, error) {
 	p := b.parsePath(path)
-	owner, cal, err := b.resolveCalendar(ctx, p)
+	owner, cal, _, err := b.resolveCalendar(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -189,24 +189,43 @@ func decodeCalendar(blob []byte) (*goical.Calendar, error) {
 	return goical.NewDecoder(bytes.NewReader(blob)).Decode()
 }
 
-func (b *Backend) toObject(email, slug string, o *storage.Object) (caldav.CalendarObject, error) {
+// toObject builds a CalendarObject for a viewer at the given access level,
+// applying CLASS-based redaction: it returns keep=false when the object must be
+// hidden from the viewer (CLASS:PRIVATE for a read-only sharee), and a redacted
+// body for CLASS:CONFIDENTIAL.
+func (b *Backend) toObject(email, slug, level string, o *storage.Object) (co caldav.CalendarObject, keep bool, err error) {
 	cal, err := decodeCalendar(o.Blob)
 	if err != nil {
-		return caldav.CalendarObject{}, err
+		return caldav.CalendarObject{}, false, err
+	}
+	keep, served := redactForViewer(cal, level)
+	if !keep {
+		return caldav.CalendarObject{}, false, nil
+	}
+	etag := o.ETag
+	length := o.SizeBytes
+	if served != cal {
+		// Redacted body: recompute size, and vary the ETag so a sync client
+		// never confuses the busy block with the full object it might later be
+		// entitled to.
+		if blob, eerr := ical.Emit(served); eerr == nil {
+			length = int64(len(blob))
+			etag = ical.ETag(blob)
+		}
 	}
 	return caldav.CalendarObject{
 		Path:          b.objectPath(email, slug, o.Href),
 		ModTime:       o.ModifiedAt,
-		ContentLength: o.SizeBytes,
-		ETag:          o.ETag,
-		Data:          cal,
-	}, nil
+		ContentLength: length,
+		ETag:          etag,
+		Data:          served,
+	}, true, nil
 }
 
 // GetCalendarObject returns one stored object by path.
 func (b *Backend) GetCalendarObject(ctx context.Context, path string, req *caldav.CalendarCompRequest) (*caldav.CalendarObject, error) {
 	p := b.parsePath(path)
-	owner, cal, err := b.resolveCalendar(ctx, p)
+	owner, cal, level, err := b.resolveCalendar(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -214,9 +233,14 @@ func (b *Backend) GetCalendarObject(ctx context.Context, path string, req *calda
 	if err != nil {
 		return nil, webdav.NewHTTPError(http.StatusNotFound, err)
 	}
-	co, err := b.toObject(owner.Email, cal.Slug, obj)
+	co, keep, err := b.toObject(owner.Email, cal.Slug, level, obj)
 	if err != nil {
 		return nil, err
+	}
+	if !keep {
+		// The object exists but the viewer may not see it (CLASS:PRIVATE);
+		// report it as absent rather than revealing its existence.
+		return nil, webdav.NewHTTPError(http.StatusNotFound, errors.New("not found"))
 	}
 	return &co, nil
 }
@@ -224,7 +248,7 @@ func (b *Backend) GetCalendarObject(ctx context.Context, path string, req *calda
 // ListCalendarObjects returns every object in a calendar.
 func (b *Backend) ListCalendarObjects(ctx context.Context, path string, req *caldav.CalendarCompRequest) ([]caldav.CalendarObject, error) {
 	p := b.parsePath(path)
-	owner, cal, err := b.resolveCalendar(ctx, p)
+	owner, cal, level, err := b.resolveCalendar(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -234,9 +258,12 @@ func (b *Backend) ListCalendarObjects(ctx context.Context, path string, req *cal
 	}
 	out := make([]caldav.CalendarObject, 0, len(objs))
 	for i := range objs {
-		co, err := b.toObject(owner.Email, cal.Slug, &objs[i])
+		co, keep, err := b.toObject(owner.Email, cal.Slug, level, &objs[i])
 		if err != nil {
 			return nil, err
+		}
+		if !keep {
+			continue // hidden from this viewer (CLASS:PRIVATE)
 		}
 		out = append(out, co)
 	}
@@ -276,12 +303,19 @@ func (b *Backend) PutCalendarObject(ctx context.Context, path string, cal *goica
 		return nil, webdav.NewHTTPError(http.StatusBadRequest, err)
 	}
 
-	existing, getErr := b.db.ObjectByHref(ctx, calRow.ID, p.object)
+	_, getErr := b.db.ObjectByHref(ctx, calRow.ID, p.object)
 	// A lookup error other than "not found" is a real failure, not an absence.
 	if getErr != nil && !errors.Is(getErr, storage.ErrNotFound) {
 		return nil, getErr
 	}
 	exists := getErr == nil
+
+	// ifMatchETag, when set, gates the write on a specific stored ETag. We hand
+	// it to PutObjectIfMatch so the compare-and-swap happens inside the write
+	// transaction; comparing existing.ETag here and then calling PutObject would
+	// leave a window for a concurrent writer to clobber (lost update).
+	var ifMatchETag string
+	haveIfMatchETag := false
 	switch {
 	case opts != nil && opts.IfNoneMatch.IsSet():
 		if exists {
@@ -291,18 +325,28 @@ func (b *Backend) PutCalendarObject(ctx context.Context, path string, cal *goica
 		if !exists {
 			return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, errors.New("resource does not exist"))
 		}
-		ok, err := opts.IfMatch.MatchETag(existing.ETag)
-		if err != nil {
-			return nil, webdav.NewHTTPError(http.StatusBadRequest, err)
-		}
-		if !ok {
-			return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, errors.New("etag mismatch"))
+		// "If-Match: *" requires only that the resource exists (checked above).
+		// A specific ETag is verified atomically by PutObjectIfMatch below.
+		if !opts.IfMatch.IsWildcard() {
+			etag, err := opts.IfMatch.ETag()
+			if err != nil {
+				return nil, webdav.NewHTTPError(http.StatusBadRequest, err)
+			}
+			ifMatchETag = etag
+			haveIfMatchETag = true
 		}
 	}
 
-	obj, err := b.db.PutObject(ctx, calRow.ID, p.object, blob)
+	var obj *storage.Object
+	if haveIfMatchETag {
+		obj, err = b.db.PutObjectIfMatch(ctx, calRow.ID, p.object, blob, ifMatchETag)
+	} else {
+		obj, err = b.db.PutObject(ctx, calRow.ID, p.object, blob)
+	}
 	if err != nil {
 		switch {
+		case errors.Is(err, storage.ErrPreconditionFailed):
+			return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, err)
 		case errors.Is(err, storage.ErrUIDConflict):
 			return nil, webdav.NewHTTPError(http.StatusConflict, err)
 		case errors.Is(err, storage.ErrComponentSwap):

@@ -64,6 +64,74 @@ func TestSessionTouchSlidesExpiry(t *testing.T) {
 	}
 }
 
+func TestPurgeExpiredSessions(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	u, _ := db.UpsertUserOnLogin(ctx, "reap", "reap@example.com", "Reap")
+
+	live, _ := db.CreateSession(ctx, u.ID, time.Hour, "", "")
+	dead, _ := db.CreateSession(ctx, u.ID, -time.Hour, "", "")
+
+	n, err := db.PurgeExpiredSessions(ctx)
+	if err != nil {
+		t.Fatalf("PurgeExpiredSessions: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("purged %d, want 1", n)
+	}
+	// The live session survives; the expired one is gone from the table.
+	if _, err := db.SessionByID(ctx, live.ID); err != nil {
+		t.Fatalf("live session removed: %v", err)
+	}
+	var count int
+	db.QueryRowContext(ctx, "SELECT count(*) FROM sessions WHERE id = ?", dead.ID).Scan(&count)
+	if count != 0 {
+		t.Fatalf("expired session still present (%d rows)", count)
+	}
+}
+
+func TestPurgeExpiredOIDCFlows(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	if err := db.CreateOIDCFlow(ctx, OIDCFlow{State: "live", CodeVerifier: "v", Nonce: "n"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateOIDCFlow(ctx, OIDCFlow{State: "dead", CodeVerifier: "v", Nonce: "n"}, -time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := db.PurgeExpiredOIDCFlows(ctx)
+	if err != nil {
+		t.Fatalf("PurgeExpiredOIDCFlows: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("purged %d, want 1 (only the expired flow)", n)
+	}
+	var count int
+	db.QueryRowContext(ctx, "SELECT count(*) FROM oidc_flows WHERE state = ?", "live").Scan(&count)
+	if count != 1 {
+		t.Fatalf("live flow was removed (%d rows)", count)
+	}
+}
+
+func TestPurgeExpiredCombined(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	u, _ := db.UpsertUserOnLogin(ctx, "combined", "combined@example.com", "C")
+
+	db.CreateSession(ctx, u.ID, -time.Hour, "", "")
+	db.CreateOIDCFlow(ctx, OIDCFlow{State: "x", CodeVerifier: "v", Nonce: "n"}, -time.Hour)
+
+	n, err := db.PurgeExpired(ctx)
+	if err != nil {
+		t.Fatalf("PurgeExpired: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("PurgeExpired removed %d, want 2", n)
+	}
+}
+
 func TestOIDCFlowTakeIsOneShot(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()

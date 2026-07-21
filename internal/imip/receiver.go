@@ -117,14 +117,50 @@ func (r *Receiver) poll(ctx context.Context) error {
 		}
 		r.process(ctx, raw)
 
-		// Mark handled: move to the processed folder if set, else flag Seen.
-		if r.cfg.ProcessedFolder != "" {
-			client.Move(set, r.cfg.ProcessedFolder).Wait()
-		} else {
-			client.Store(set, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagSeen}}, nil).Close()
-		}
+		markHandled(imapFlagger{client}, set, r.cfg.ProcessedFolder, r.logger)
 	}
 	return nil
+}
+
+// messageFlagger abstracts the two ways a handled message is retired from the
+// polled folder, so the move-or-mark-seen fallback logic is testable without a
+// live IMAP server.
+type messageFlagger interface {
+	Move(set imap.UIDSet, folder string) error
+	MarkSeen(set imap.UIDSet) error
+}
+
+// imapFlagger adapts a live IMAP client to messageFlagger.
+type imapFlagger struct{ c *imapclient.Client }
+
+func (f imapFlagger) Move(set imap.UIDSet, folder string) error {
+	_, err := f.c.Move(set, folder).Wait()
+	return err
+}
+
+func (f imapFlagger) MarkSeen(set imap.UIDSet) error {
+	return f.c.Store(set, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagSeen}}, nil).Close()
+}
+
+// markHandled retires a processed message from the polled folder. When a
+// processed folder is configured it moves the message there; if that move fails
+// it falls back to flagging the message Seen (and logs the failure) so an
+// un-moved message is not left unflagged and therefore refetched and
+// reprocessed on every poll.
+func markHandled(f messageFlagger, set imap.UIDSet, processedFolder string, logger *slog.Logger) {
+	if processedFolder != "" {
+		if err := f.Move(set, processedFolder); err != nil {
+			logger.Warn("imap move to processed folder failed; marking seen instead",
+				"err", err, "folder", processedFolder)
+			if serr := f.MarkSeen(set); serr != nil {
+				logger.Warn("imap mark seen failed after move failure", "err", serr)
+			}
+		}
+		return
+	}
+	if err := f.MarkSeen(set); err != nil {
+		logger.Warn("imap mark seen failed", "err", err)
+	}
 }
 
 func (r *Receiver) process(ctx context.Context, raw []byte) {

@@ -43,18 +43,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
-func (s *Server) placeholder(heading, message string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		user, _ := oidc.UserFromContext(r.Context())
-		active := strings.ToLower(heading)
-		s.render(w, "placeholder", page{
-			User:   user,
-			Active: active,
-			Data:   struct{ Heading, Message string }{heading, message},
-		})
-	}
-}
-
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	user, _ := oidc.UserFromContext(r.Context())
 	ctx := r.Context()

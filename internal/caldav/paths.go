@@ -1,7 +1,6 @@
 package caldav
 
 import (
-	"net/url"
 	"path"
 	"strings"
 )
@@ -10,9 +9,12 @@ import (
 // user's calendar collections.
 const homeSetName = "calendars"
 
-// seg URL-escapes one path segment. For ordinary emails and slugs this is a
-// no-op, but it keeps hrefs valid for addresses with unusual characters.
-func seg(s string) string { return url.PathEscape(s) }
+// seg returns one path segment RAW (unescaped). go-webdav stores the returned
+// Path in a url.URL and escapes it exactly once when it marshals the href, so
+// pre-escaping here would double-encode (for example "my event.ics" would go on
+// the wire as "my%2520event.ics"). Callers hand seg the decoded value and let
+// go-webdav do the single round of percent-encoding.
+func seg(s string) string { return s }
 
 // principalPath returns the user principal URL, for example
 // "/dav/owner@example.com/".
