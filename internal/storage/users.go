@@ -19,14 +19,16 @@ var ErrEmailTaken = errors.New("storage: email already in use by another account
 
 // User mirrors a row in the users table.
 type User struct {
-	ID          int64
-	OIDCSub     string
-	Email       string
-	DisplayName string
-	IsAdmin     bool
-	DisplayTZ   string
-	CreatedAt   time.Time
-	LastLoginAt *time.Time
+	ID            int64
+	OIDCSub       string
+	Email         string
+	DisplayName   string
+	IsAdmin       bool
+	DisplayTZ     string
+	CreatedAt     time.Time
+	LastLoginAt   *time.Time
+	DeactivatedAt *time.Time
+	PurgeAfter    *time.Time
 }
 
 // parseTime parses a stored RFC3339 timestamp. It stays fail-closed (a
@@ -46,8 +48,8 @@ func parseTime(s string) time.Time {
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var created string
-	var last sql.NullString
-	err := row.Scan(&u.ID, &u.OIDCSub, &u.Email, &u.DisplayName, &u.IsAdmin, &u.DisplayTZ, &created, &last)
+	var last, deact, purge sql.NullString
+	err := row.Scan(&u.ID, &u.OIDCSub, &u.Email, &u.DisplayName, &u.IsAdmin, &u.DisplayTZ, &created, &last, &deact, &purge)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -59,10 +61,18 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 		t := parseTime(last.String)
 		u.LastLoginAt = &t
 	}
+	if deact.Valid {
+		t := parseTime(deact.String)
+		u.DeactivatedAt = &t
+	}
+	if purge.Valid {
+		t := parseTime(purge.String)
+		u.PurgeAfter = &t
+	}
 	return &u, nil
 }
 
-const userCols = "id, oidc_sub, email, display_name, is_admin, display_tz, created_at, last_login_at"
+const userCols = "id, oidc_sub, email, display_name, is_admin, display_tz, created_at, last_login_at, deactivated_at, purge_after"
 
 // UpsertUserOnLogin inserts a new user keyed by OIDC sub, or updates the
 // email, display name, and last_login_at of an existing one. It returns the
