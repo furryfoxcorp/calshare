@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net/mail"
+	"strconv"
 	"strings"
 
 	goical "github.com/emersion/go-ical"
@@ -20,10 +21,12 @@ import (
 
 // Outcomes recorded for inbound messages.
 const (
-	OutcomeApplied   = "applied"
-	OutcomeNoMatch   = "no_match"
-	OutcomeMalformed = "malformed"
-	OutcomeDuplicate = "duplicate"
+	OutcomeApplied      = "applied"
+	OutcomeNoMatch      = "no_match"
+	OutcomeMalformed    = "malformed"
+	OutcomeDuplicate    = "duplicate"
+	OutcomeUnauthorized = "unauthorized" // From does not match the ATTENDEE
+	OutcomeStale        = "stale"        // superseded by an already-applied reply
 )
 
 // ApplyReply parses a raw RFC 5322 message, finds an iTIP REPLY, and updates
@@ -80,20 +83,57 @@ func ApplyReply(ctx context.Context, db *storage.DB, raw []byte) (outcome, uid s
 		return OutcomeMalformed, uid, errors.New("reply missing attendee or partstat")
 	}
 
+	// Attendee-spoofing guard: the RFC 5322 From address must match the ATTENDEE
+	// whose PARTSTAT this REPLY changes. Without this check anyone who knows a
+	// UID plus an attendee address could email a forged REPLY and flip that
+	// attendee's status. This binding is best-effort — the From header is itself
+	// forgeable without DKIM/SPF verification, which is out of scope here — but
+	// tying the envelope sender to the iTIP ATTENDEE is what RFC 6047/6638
+	// receivers are expected to do and defeats the trivial spoof.
+	fromAddr := mailtoAddr(msg.Header.Get("From"))
+	if a, perr := mail.ParseAddress(msg.Header.Get("From")); perr == nil {
+		fromAddr = mailtoAddr(a.Address)
+	}
+	if fromAddr == "" || fromAddr != email {
+		return OutcomeUnauthorized, uid, nil
+	}
+
+	// Staleness inputs (RFC 5546 3.2.3): a lower SEQUENCE, or an equal SEQUENCE
+	// with an older-or-equal DTSTAMP, must be ignored.
+	seq := 0
+	if p := event.Props.Get("SEQUENCE"); p != nil {
+		if n, cerr := strconv.Atoi(strings.TrimSpace(p.Value)); cerr == nil {
+			seq = n
+		}
+	}
+	dtstamp := ""
+	if p := event.Props.Get("DTSTAMP"); p != nil {
+		dtstamp = strings.TrimSpace(p.Value)
+	}
+
 	obj, err := db.ObjectByUIDAny(ctx, uid)
 	if err != nil {
 		return OutcomeNoMatch, uid, nil
 	}
-	if err := db.UpdateAttendeePartstat(ctx, obj.ID, email, partstat, "2.0"); err != nil {
+	applied, err := db.UpdateAttendeePartstatFromReply(ctx, obj.ID, email, partstat, "2.0", seq, dtstamp)
+	if err != nil {
 		// No such attendee on the event is still a "no match" for our purposes.
 		return OutcomeNoMatch, uid, nil
 	}
+	if !applied {
+		// A newer reply for this attendee was already applied; ignore this one
+		// and do not deposit it in the organizer's Inbox.
+		return OutcomeStale, uid, nil
+	}
 
-	// Deposit the REPLY into the organizer's Inbox so their client sees it.
+	// Deposit the REPLY into the organizer's Inbox so their client sees it. The
+	// href includes the attendee address so replies from different attendees for
+	// the same UID do not overwrite each other (CreateInboxObject upserts on
+	// (user_id, href)).
 	if ownerID, oerr := db.CalendarOwner(ctx, obj.CalendarID); oerr == nil {
 		_ = db.CreateInboxObject(ctx, &storage.InboxObject{
 			UserID:      ownerID,
-			Href:        sanitizeHref(uid) + "-reply.ics",
+			Href:        sanitizeHref(uid) + "-" + sanitizeHref(email) + "-reply.ics",
 			ETag:        ical.ETag(calBytes),
 			Blob:        calBytes,
 			Method:      "REPLY",

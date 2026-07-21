@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,6 +128,61 @@ func TestShareRateLimit(t *testing.T) {
 	}
 	if last != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after burst, got %d", last)
+	}
+}
+
+func TestSharePasswordGuessingIsRateLimited(t *testing.T) {
+	// Wrong-password requests must be throttled BEFORE bcrypt: after the burst
+	// limit, further guesses get 429, not another 401 (and not unbounded bcrypt).
+	s := newSetup(t, "hunter2")
+	var last int
+	for i := 0; i < 65; i++ {
+		res := s.get(t, "/share/"+s.secret+".ics", true, "wrong")
+		last = res.StatusCode
+	}
+	if last != http.StatusTooManyRequests {
+		t.Fatalf("password guessing not throttled: last status = %d, want 429", last)
+	}
+}
+
+func TestLimiterPrunesIdleEntries(t *testing.T) {
+	l := newLimiter(5, time.Minute)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	// Touch many distinct tokens, each once.
+	for id := int64(0); id < 1000; id++ {
+		l.allow(id, base)
+	}
+	if len(l.hits) != 1000 {
+		t.Fatalf("expected 1000 entries after touching 1000 tokens, got %d", len(l.hits))
+	}
+	// Well after the window, a single request for a new token triggers a sweep
+	// that evicts every entry whose timestamps have all aged out.
+	l.allow(9999, base.Add(2*time.Minute))
+	if len(l.hits) != 1 {
+		t.Fatalf("idle entries not pruned: %d remain, want 1 (only the active token)", len(l.hits))
+	}
+	if _, ok := l.hits[9999]; !ok {
+		t.Error("active token entry should survive the sweep")
+	}
+}
+
+func TestEmptyCalendarEscapesName(t *testing.T) {
+	// A view name with a CRLF and injected property must be escaped, not emitted
+	// as extra ICS lines.
+	out := string(emptyCalendar("Evil\r\nX-INJECTED:pwned\nBUSY"))
+	if contains(out, "\r\nX-INJECTED:pwned") {
+		t.Errorf("name injected raw ICS lines:\n%q", out)
+	}
+	if !contains(out, "X-WR-CALNAME:") {
+		t.Errorf("X-WR-CALNAME missing:\n%q", out)
+	}
+	// The literal newlines must survive as escaped \n, not real line breaks.
+	if !contains(out, `X-WR-CALNAME:Evil\nX-INJECTED:pwned\nBUSY`) {
+		t.Errorf("name not escaped as expected:\n%q", out)
+	}
+	// Exactly one X-WR-CALNAME line (no injected split).
+	if strings.Count(out, "X-WR-CALNAME") != 1 {
+		t.Errorf("expected exactly one X-WR-CALNAME occurrence:\n%q", out)
 	}
 }
 

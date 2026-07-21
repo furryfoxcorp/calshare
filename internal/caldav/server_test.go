@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -161,6 +162,40 @@ func TestIfNoneMatchConflict(t *testing.T) {
 	}
 }
 
+func TestIfMatchPut(t *testing.T) {
+	f := newFixture(t)
+	objPath := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/ifm.ics"
+
+	put := f.do(t, "PUT", objPath, eventICS("ifm"), map[string]string{"Content-Type": "text/calendar"})
+	if put.StatusCode != http.StatusCreated && put.StatusCode != http.StatusNoContent {
+		t.Fatalf("initial PUT = %d", put.StatusCode)
+	}
+	get := f.do(t, "GET", objPath, "", nil)
+	etag := get.Header.Get("ETag")
+	body(t, get)
+	if etag == "" {
+		t.Fatal("no ETag to condition on")
+	}
+
+	// Stale ETag must be rejected with 412 (atomic compare-and-swap).
+	stale := f.do(t, "PUT", objPath, eventICS("ifm"), map[string]string{
+		"Content-Type": "text/calendar",
+		"If-Match":     `"stale-etag"`,
+	})
+	if stale.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("stale If-Match PUT = %d, want 412", stale.StatusCode)
+	}
+
+	// Current ETag succeeds.
+	ok := f.do(t, "PUT", objPath, eventICS("ifm"), map[string]string{
+		"Content-Type": "text/calendar",
+		"If-Match":     etag,
+	})
+	if ok.StatusCode != http.StatusCreated && ok.StatusCode != http.StatusNoContent {
+		t.Fatalf("matching If-Match PUT = %d, want 201/204, body=%s", ok.StatusCode, body(t, ok))
+	}
+}
+
 func TestCalendarQueryReport(t *testing.T) {
 	f := newFixture(t)
 	objPath := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/ev3.ics"
@@ -286,14 +321,123 @@ func TestPrincipalPropfindHasSchedulingProps(t *testing.T) {
 	for _, want := range []string{
 		"calendar-home-set",
 		"/dav/" + testEmail + "/calendars/",
-		"schedule-inbox-URL",
-		"schedule-outbox-URL",
 		"mailto:" + testEmail,
 		"INDIVIDUAL",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("principal propfind missing %q:\n%s", want, got)
 		}
+	}
+	// Scheduling over CalDAV is not implemented, and the inbox/outbox
+	// collections 404, so the principal must NOT advertise them.
+	for _, dead := range []string{"schedule-inbox-URL", "schedule-outbox-URL"} {
+		if strings.Contains(got, dead) {
+			t.Errorf("principal propfind still advertises unimplemented %q:\n%s", dead, got)
+		}
+	}
+}
+
+// TestFreeBusyOverlapAndAllDay covers RFC 4791 §7.10: an event that starts
+// before the window but overlaps it must be reported busy (clamped), and a
+// single-day all-day event (VALUE=DATE DTSTART, no DTEND) counts as a full day.
+func TestFreeBusyOverlapAndAllDay(t *testing.T) {
+	f := newFixture(t)
+
+	// Event straddling the window boundary: 2025-12-31T23:00Z–2026-01-01T01:00Z.
+	overlap := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nBEGIN:VEVENT\r\nUID:overlap\r\n" +
+		"DTSTAMP:20251231T000000Z\r\nDTSTART:20251231T230000Z\r\nDTEND:20260101T010000Z\r\nSUMMARY:NYE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	f.do(t, "PUT", "/dav/"+testEmail+"/calendars/"+f.cal.Slug+"/overlap.ics", overlap, map[string]string{"Content-Type": "text/calendar"})
+
+	// All-day single-day event: VALUE=DATE DTSTART, no DTEND, on 2026-01-15.
+	allday := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nBEGIN:VEVENT\r\nUID:allday\r\n" +
+		"DTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260115\r\nSUMMARY:Holiday\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	f.do(t, "PUT", "/dav/"+testEmail+"/calendars/"+f.cal.Slug+"/allday.ics", allday, map[string]string{"Content-Type": "text/calendar"})
+
+	report := `<?xml version="1.0"?>
+<C:free-busy-query xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <C:time-range start="20260101T000000Z" end="20260201T000000Z"/>
+</C:free-busy-query>`
+	res := f.do(t, "REPORT", "/dav/"+testEmail+"/calendars/"+f.cal.Slug+"/", report, map[string]string{"Content-Type": "application/xml"})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	got := body(t, res)
+	// Overlapping event is clamped to the window start (00:00Z), not dropped.
+	if !strings.Contains(got, "FREEBUSY;FBTYPE=BUSY:20260101T000000Z/20260101T010000Z") {
+		t.Errorf("overlapping busy period missing/unclamped:\n%s", got)
+	}
+	// All-day event spans a full 24h day.
+	if !strings.Contains(got, "FREEBUSY;FBTYPE=BUSY:20260115T000000Z/20260116T000000Z") {
+		t.Errorf("all-day busy period missing:\n%s", got)
+	}
+}
+
+// TestObjectPathHrefRoundTrips checks that hrefs for principals/objects with a
+// space, apostrophe, and non-ASCII character are emitted with exactly one round
+// of percent-encoding (no doubled %25) and decode back to the original values.
+func TestObjectPathHrefRoundTrips(t *testing.T) {
+	b := NewBackend(nil, "/dav", nil)
+	const email = "o'brien@café.com"
+	const slug = "home"
+	const name = "my event.ics"
+
+	raw := b.objectPath(email, slug, name)
+	// Emit the href the way go-webdav does: store the path in a url.URL and
+	// stringify it (a single round of escaping).
+	href := (&url.URL{Path: raw}).String()
+
+	if strings.Contains(href, "%25") {
+		t.Errorf("href is double-encoded (contains %%25): %s", href)
+	}
+
+	// The net/http server decodes %XX before parsePath sees r.URL.Path.
+	u, err := url.Parse(href)
+	if err != nil {
+		t.Fatalf("emitted href does not parse: %v", err)
+	}
+	p := b.parsePath(u.Path)
+	if p.email != email {
+		t.Errorf("email round-trip: got %q, want %q", p.email, email)
+	}
+	if p.slug != slug {
+		t.Errorf("slug round-trip: got %q, want %q", p.slug, slug)
+	}
+	if p.object != name {
+		t.Errorf("object round-trip: got %q, want %q", p.object, name)
+	}
+}
+
+// TestReportBodyTooLargeReturns413 checks that an over-limit REPORT body yields
+// an explicit 413 rather than being silently truncated to invalid XML, and that
+// an under-limit large body is passed through and processed.
+func TestReportBodyTooLargeReturns413(t *testing.T) {
+	f := newFixture(t)
+	calPath := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/"
+
+	// Build a valid calendar-query padded with a comment so it exceeds the cap.
+	head := `<?xml version="1.0"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><d:getetag/></d:prop>
+  <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/></c:comp-filter></c:filter>
+`
+	over := head + "<!-- " + strings.Repeat("x", maxReportBodySize+1024) + " -->\n</c:calendar-query>"
+	res := f.do(t, "REPORT", calPath, over, map[string]string{"Depth": "1", "Content-Type": "application/xml"})
+	if res.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-limit REPORT = %d, want 413", res.StatusCode)
+	}
+
+	// A large-but-under-limit body must be processed normally (207), not rejected.
+	f.do(t, "PUT", calPath+"big.ics", eventICS("big"), map[string]string{"Content-Type": "text/calendar"})
+	under := head + "<!-- " + strings.Repeat("y", 512*1024) + " -->\n</c:calendar-query>"
+	if len(under) >= maxReportBodySize {
+		t.Fatalf("under-limit fixture is not actually under the limit")
+	}
+	res2 := f.do(t, "REPORT", calPath, under, map[string]string{"Depth": "1", "Content-Type": "application/xml"})
+	if res2.StatusCode != http.StatusMultiStatus {
+		t.Fatalf("under-limit REPORT = %d, want 207", res2.StatusCode)
+	}
+	if got := body(t, res2); !strings.Contains(got, "big.ics") {
+		t.Errorf("under-limit REPORT did not process the body:\n%s", got)
 	}
 }
 

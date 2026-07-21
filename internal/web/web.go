@@ -43,7 +43,12 @@ type Server struct {
 func NewServer(db *storage.DB, sessions *oidc.Manager, auth *oidc.Authenticator, audlog *audit.Logger, sched *scheduling.Scheduler, dataKey []byte, externalURL string) *Server {
 	funcs := template.FuncMap{
 		"date": fmtDate,
-		"div":  func(a, b int) int { if b == 0 { return 0 }; return a / b },
+		"div": func(a, b int) int {
+			if b == 0 {
+				return 0
+			}
+			return a / b
+		},
 	}
 
 	pageFiles := map[string]string{

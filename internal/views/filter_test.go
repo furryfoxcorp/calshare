@@ -179,6 +179,90 @@ func TestPrivateOverrideBecomesExdate(t *testing.T) {
 	}
 }
 
+// recurringUTCOverride has a master DTSTART in America/New_York but a private
+// override whose RECURRENCE-ID is expressed in UTC (the shape published feeds
+// commonly emit). The EXDATE must denote the same absolute instant, so it must
+// be UTC too, with no TZID param.
+const recurringUTCOverride = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//t//EN
+BEGIN:VEVENT
+UID:series-2
+DTSTAMP:20260101T000000Z
+DTSTART;TZID=America/New_York:20260105T090000
+DTEND;TZID=America/New_York:20260105T093000
+RRULE:FREQ=WEEKLY;COUNT=5
+SUMMARY:Standup
+END:VEVENT
+BEGIN:VEVENT
+UID:series-2
+DTSTAMP:20260101T000000Z
+RECURRENCE-ID:20260112T140000Z
+DTSTART;TZID=America/New_York:20260112T090000
+DTEND;TZID=America/New_York:20260112T093000
+CLASS:PRIVATE
+SUMMARY:Private one-off
+END:VEVENT
+END:VCALENDAR
+`
+
+func TestPrivateOverrideExdatePreservesUTCRecurrenceID(t *testing.T) {
+	out, err := Apply(parse(t, recurringUTCOverride), Spec{Preset: PresetFull, IncludeTentative: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := emit(t, out)
+	// The EXDATE must match the override's UTC RECURRENCE-ID exactly: a Z value
+	// with NO TZID param. Stamping the master's TZID would be malformed and
+	// would name a different instant, leaving the private instance visible.
+	if !strings.Contains(s, "EXDATE:20260112T140000Z") {
+		t.Errorf("EXDATE should be the UTC value with no TZID:\n%s", s)
+	}
+	if strings.Contains(s, "EXDATE;TZID=America/New_York:20260112T140000Z") {
+		t.Errorf("EXDATE must not carry a TZID over a UTC (Z) value:\n%s", s)
+	}
+	if strings.Contains(s, "Private one-off") {
+		t.Error("private override leaked into output")
+	}
+}
+
+// recurringDateOverride has a VALUE=DATE (all-day) master and a private
+// VALUE=DATE override; the EXDATE must keep VALUE=DATE.
+const recurringDateOverride = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//t//EN
+BEGIN:VEVENT
+UID:series-3
+DTSTAMP:20260101T000000Z
+DTSTART;VALUE=DATE:20260105
+RRULE:FREQ=WEEKLY;COUNT=5
+SUMMARY:All day standup
+END:VEVENT
+BEGIN:VEVENT
+UID:series-3
+DTSTAMP:20260101T000000Z
+RECURRENCE-ID;VALUE=DATE:20260112
+DTSTART;VALUE=DATE:20260112
+CLASS:PRIVATE
+SUMMARY:Private all-day
+END:VEVENT
+END:VCALENDAR
+`
+
+func TestPrivateOverrideExdatePreservesValueDate(t *testing.T) {
+	out, err := Apply(parse(t, recurringDateOverride), Spec{Preset: PresetFull, IncludeTentative: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := emit(t, out)
+	if !strings.Contains(s, "EXDATE;VALUE=DATE:20260112") {
+		t.Errorf("EXDATE should keep VALUE=DATE:\n%s", s)
+	}
+	if strings.Contains(s, "Private all-day") {
+		t.Error("private override leaked into output")
+	}
+}
+
 func TestExcludedMasterPromotesPublicOverride(t *testing.T) {
 	// Master is private (excluded by default), the override is public.
 	body := strings.Replace(recurringWithPrivateOverride, "SUMMARY:Standup", "SUMMARY:Standup\nCLASS:PRIVATE", 1)

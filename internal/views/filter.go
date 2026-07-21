@@ -67,15 +67,13 @@ func filterSeries(comps []*goical.Component, rules map[string]Rule, s Spec) []*g
 		return out
 	}
 
-	masterTZID := tzidOf(master, "DTSTART")
-
 	if !dropByFlags(master, s) {
 		// Master is included. Keep it; reconcile overrides.
 		kept := filterEvent(master, rules, s.busyLabel())
 		var out []*goical.Component
 		for _, ov := range overrides {
 			if dropByFlags(ov, s) {
-				addExdate(kept, ov, masterTZID) // hide this instance
+				addExdate(kept, ov) // hide this instance
 			} else {
 				out = append(out, filterEvent(ov, rules, s.busyLabel()))
 			}
@@ -100,24 +98,30 @@ func filterSeries(comps []*goical.Component, rules map[string]Rule, s Spec) []*g
 	return out
 }
 
-// tzidOf returns the TZID parameter of a property, if any.
-func tzidOf(c *goical.Component, prop string) string {
-	if p := c.Props.Get(prop); p != nil && p.Params != nil {
-		return p.Params.Get("TZID")
-	}
-	return ""
-}
-
-// addExdate appends an EXDATE to the master for the override's RECURRENCE-ID,
-// matching the master DTSTART's TZID (the most common published-feed bug).
-func addExdate(master, override *goical.Component, masterTZID string) {
+// addExdate appends an EXDATE to the master that excludes the occurrence named
+// by the override's RECURRENCE-ID. An RRULE-expanding client matches EXDATE to
+// occurrences by absolute instant, so the EXDATE must denote the SAME instant
+// as the RECURRENCE-ID: we copy the RECURRENCE-ID's own value together with its
+// own value-type parameters (TZID or VALUE=DATE). Stamping the master's TZID
+// onto a UTC ("...Z") RECURRENCE-ID would emit a malformed value that names the
+// wrong instant, leaving the excluded (often private) instance still visible.
+func addExdate(master, override *goical.Component) {
 	rid := override.Props.Get("RECURRENCE-ID")
 	if rid == nil {
 		return
 	}
 	ex := goical.Prop{Name: "EXDATE", Value: rid.Value}
-	if masterTZID != "" {
-		ex.Params = goical.Params{"TZID": []string{masterTZID}}
+	// Preserve only the value-type params that define the instant. RANGE and
+	// other RECURRENCE-ID-specific params are not valid on EXDATE.
+	if rid.Params != nil {
+		for _, k := range []string{"TZID", "VALUE"} {
+			if v := rid.Params.Get(k); v != "" {
+				if ex.Params == nil {
+					ex.Params = goical.Params{}
+				}
+				ex.Params[k] = []string{v}
+			}
+		}
 	}
 	master.Props["EXDATE"] = append(master.Props["EXDATE"], ex)
 }

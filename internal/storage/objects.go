@@ -11,7 +11,7 @@ import (
 
 // Object-related errors.
 var (
-	ErrUIDConflict  = errors.New("storage: UID already exists at a different href")
+	ErrUIDConflict   = errors.New("storage: UID already exists at a different href")
 	ErrComponentSwap = errors.New("storage: cannot change component type of an existing resource")
 	// ErrUIDChanged is returned when an update to an existing resource carries a
 	// different UID than the one already stored at that href. RFC 4791 requires

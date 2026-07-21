@@ -17,15 +17,15 @@ import (
 // CALDAV_* environment variable.
 type Config struct {
 	// Core
-	ListenAddr        string        `toml:"listen_addr"`         // CALDAV_LISTEN_ADDR
-	ExternalURL       string        `toml:"external_url"`        // CALDAV_EXTERNAL_URL
-	DBPath            string        `toml:"db_path"`             // CALDAV_DB_PATH
-	SessionKey        string        `toml:"session_key"`         // CALDAV_SESSION_KEY (base64 or raw)
-	DataKey           string        `toml:"data_key"`            // CALDAV_DATA_KEY
-	LogLevel          string        `toml:"log_level"`           // CALDAV_LOG_LEVEL
-	TrustProxyHeaders bool          `toml:"trust_proxy_headers"` // CALDAV_TRUST_PROXY_HEADERS
-	DefaultTZ         string        `toml:"default_tz"`          // CALDAV_DEFAULT_TZ
-	AutoMigrate       bool          `toml:"auto_migrate"`        // CALDAV_AUTO_MIGRATE
+	ListenAddr        string `toml:"listen_addr"`         // CALDAV_LISTEN_ADDR
+	ExternalURL       string `toml:"external_url"`        // CALDAV_EXTERNAL_URL
+	DBPath            string `toml:"db_path"`             // CALDAV_DB_PATH
+	SessionKey        string `toml:"session_key"`         // CALDAV_SESSION_KEY (base64 or raw)
+	DataKey           string `toml:"data_key"`            // CALDAV_DATA_KEY
+	LogLevel          string `toml:"log_level"`           // CALDAV_LOG_LEVEL
+	TrustProxyHeaders bool   `toml:"trust_proxy_headers"` // CALDAV_TRUST_PROXY_HEADERS
+	DefaultTZ         string `toml:"default_tz"`          // CALDAV_DEFAULT_TZ
+	AutoMigrate       bool   `toml:"auto_migrate"`        // CALDAV_AUTO_MIGRATE
 
 	// OIDC
 	OIDCIssuer       string `toml:"oidc_issuer"`        // CALDAV_OIDC_ISSUER
@@ -39,21 +39,21 @@ type Config struct {
 	ICSDefaultPollInterval time.Duration `toml:"ics_default_poll_interval"` // CALDAV_ICS_DEFAULT_POLL_INTERVAL
 
 	// Scheduling and iMIP
-	SchedulingEnabled bool          `toml:"scheduling_enabled"`  // CALDAV_SCHEDULING_ENABLED
-	SMTPHost          string        `toml:"smtp_host"`           // CALDAV_SMTP_HOST
-	SMTPPort          int           `toml:"smtp_port"`           // CALDAV_SMTP_PORT
-	SMTPUser          string        `toml:"smtp_user"`           // CALDAV_SMTP_USER
-	SMTPPass          string        `toml:"smtp_pass"`           // CALDAV_SMTP_PASS
-	SMTPTLS           string        `toml:"smtp_tls"`            // CALDAV_SMTP_TLS
-	IMIPFromOverride  string        `toml:"imip_from_override"`  // CALDAV_IMIP_FROM_OVERRIDE
-	IMIPReplyAddress  string        `toml:"imip_reply_address"`  // CALDAV_IMIP_REPLY_ADDRESS
-	IMAPHost          string        `toml:"imap_host"`           // CALDAV_IMAP_HOST
-	IMAPPort          int           `toml:"imap_port"`           // CALDAV_IMAP_PORT
-	IMAPUser          string        `toml:"imap_user"`           // CALDAV_IMAP_USER
-	IMAPPass          string        `toml:"imap_pass"`           // CALDAV_IMAP_PASS
-	IMAPTLS           string        `toml:"imap_tls"`            // CALDAV_IMAP_TLS
-	IMAPFolder        string        `toml:"imap_folder"`         // CALDAV_IMAP_FOLDER
-	IMAPPollInterval  time.Duration `toml:"imap_poll_interval"`  // CALDAV_IMAP_POLL_INTERVAL
+	SchedulingEnabled bool          `toml:"scheduling_enabled"`    // CALDAV_SCHEDULING_ENABLED
+	SMTPHost          string        `toml:"smtp_host"`             // CALDAV_SMTP_HOST
+	SMTPPort          int           `toml:"smtp_port"`             // CALDAV_SMTP_PORT
+	SMTPUser          string        `toml:"smtp_user"`             // CALDAV_SMTP_USER
+	SMTPPass          string        `toml:"smtp_pass"`             // CALDAV_SMTP_PASS
+	SMTPTLS           string        `toml:"smtp_tls"`              // CALDAV_SMTP_TLS
+	IMIPFromOverride  string        `toml:"imip_from_override"`    // CALDAV_IMIP_FROM_OVERRIDE
+	IMIPReplyAddress  string        `toml:"imip_reply_address"`    // CALDAV_IMIP_REPLY_ADDRESS
+	IMAPHost          string        `toml:"imap_host"`             // CALDAV_IMAP_HOST
+	IMAPPort          int           `toml:"imap_port"`             // CALDAV_IMAP_PORT
+	IMAPUser          string        `toml:"imap_user"`             // CALDAV_IMAP_USER
+	IMAPPass          string        `toml:"imap_pass"`             // CALDAV_IMAP_PASS
+	IMAPTLS           string        `toml:"imap_tls"`              // CALDAV_IMAP_TLS
+	IMAPFolder        string        `toml:"imap_folder"`           // CALDAV_IMAP_FOLDER
+	IMAPPollInterval  time.Duration `toml:"imap_poll_interval"`    // CALDAV_IMAP_POLL_INTERVAL
 	IMAPProcessedDir  string        `toml:"imap_processed_folder"` // CALDAV_IMAP_PROCESSED_FOLDER
 }
 

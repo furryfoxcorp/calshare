@@ -28,9 +28,10 @@ const (
 
 // Server serves share links.
 type Server struct {
-	db      *storage.DB
-	limiter *limiter
-	now     func() time.Time
+	db         *storage.DB
+	limiter    *limiter
+	now        func() time.Time
+	trustProxy bool
 }
 
 // NewServer builds a share-link server.
@@ -39,7 +40,19 @@ func NewServer(db *storage.DB) *Server {
 		db:      db,
 		limiter: newLimiter(60, 5*time.Minute),
 		now:     func() time.Time { return time.Now().UTC() },
+		// Default preserves prior behavior (X-Forwarded-For trusted). clientIP is
+		// audit/display only and the limiter is keyed on token.ID, so this is not
+		// a limiter bypass either way.
+		trustProxy: true,
 	}
+}
+
+// SetTrustProxyHeaders controls whether X-Forwarded-For is trusted when
+// recording the client IP for audit. Optional setter so cmd/ can wire the
+// existing CALDAV_TRUST_PROXY_HEADERS config without changing NewServer's
+// signature; when unset the previous behavior (trust) is kept.
+func (s *Server) SetTrustProxyHeaders(trust bool) {
+	s.trustProxy = trust
 }
 
 // Register attaches the share route. GET and HEAD serve the calendar; any
@@ -89,6 +102,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, secret string) {
 		return
 	}
 
+	// Rate-limit BEFORE the bcrypt password check: otherwise a password-protected
+	// link offers unthrottled online password guessing and, because each attempt
+	// forces a bcrypt comparison, a CPU-DoS amplifier. Throttling first bounds
+	// both. The limiter is keyed on token.ID (available before auth).
+	if ok, retry := s.limiter.allow(token.ID, s.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+
 	if token.HasPassword {
 		_, pass, ok := r.BasicAuth()
 		if !ok || !token.CheckSharePassword(pass) {
@@ -96,12 +119,6 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, secret string) {
 			http.Error(w, "password required", http.StatusUnauthorized)
 			return
 		}
-	}
-
-	if ok, retry := s.limiter.allow(token.ID, s.now()); !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
-		http.Error(w, "too many requests", http.StatusTooManyRequests)
-		return
 	}
 
 	view, err := s.db.ViewByID(r.Context(), token.ViewID)
@@ -116,7 +133,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, secret string) {
 	}
 
 	etag := `"` + ical.ETag(body) + `"`
-	_ = s.db.TouchShareToken(r.Context(), token.ID, clientIP(r))
+	_ = s.db.TouchShareToken(r.Context(), token.ID, s.clientIP(r))
 
 	w.Header().Set("Content-Type", "text/calendar; charset=utf-8; component=vevent")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", safeFilename(view.Name)+".ics"))
@@ -204,7 +221,14 @@ func emptyCalendar(name string) []byte {
 	var b bytes.Buffer
 	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//furryfoxcorp//calshare//EN\r\nCALSCALE:GREGORIAN\r\n")
 	if name != "" {
-		fmt.Fprintf(&b, "X-WR-CALNAME:%s\r\n", name)
+		// Escape the name via go-ical's TEXT escaping, exactly like the non-empty
+		// path (out.Props.SetText). Raw Fprintf would let a name containing CRLF
+		// inject additional ICS lines. Strip any stray CR defensively, since
+		// SetText escapes LF but not CR.
+		prop := goical.NewProp("X-WR-CALNAME")
+		prop.SetText(name)
+		value := strings.ReplaceAll(prop.Value, "\r", "")
+		fmt.Fprintf(&b, "X-WR-CALNAME:%s\r\n", value)
 	}
 	b.WriteString("END:VCALENDAR\r\n")
 	return b.Bytes()
@@ -276,12 +300,14 @@ func safeFilename(name string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			return strings.TrimSpace(xff[:i])
+func (s *Server) clientIP(r *http.Request) string {
+	if s.trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if i := strings.IndexByte(xff, ','); i >= 0 {
+				return strings.TrimSpace(xff[:i])
+			}
+			return strings.TrimSpace(xff)
 		}
-		return strings.TrimSpace(xff)
 	}
 	return r.RemoteAddr
 }

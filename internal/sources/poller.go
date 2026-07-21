@@ -11,8 +11,12 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	goical "github.com/emersion/go-ical"
@@ -29,19 +33,139 @@ type Poller struct {
 	logger          *slog.Logger
 	defaultInterval time.Duration
 	dataKey         []byte // decrypts stored feed credentials
+
+	// blockIP reports whether a resolved feed IP must be refused (SSRF guard).
+	// nil means all destinations are allowed (self-hosters serving LAN feeds).
+	blockIP func(net.IP) bool
 }
 
 // New builds a poller. defaultInterval is used for feeds with no explicit
 // interval. dataKey decrypts upstream Basic-auth passwords; it may be nil when
 // no feed uses credentials.
+//
+// By default the poller refuses to fetch feeds whose URL resolves to a private
+// or otherwise non-global-unicast address (loopback, link-local incl. the cloud
+// metadata endpoint, RFC1918/ULA, unspecified, multicast). This is an SSRF
+// guard: an authenticated user could otherwise point a feed at an internal
+// service. Self-hosters who legitimately serve feeds on a LAN can opt out by
+// setting CALDAV_ALLOW_PRIVATE_SOURCES to a truthy value.
 func New(db *storage.DB, defaultInterval time.Duration, dataKey []byte, logger *slog.Logger) *Poller {
-	return &Poller{
+	p := &Poller{
 		db:              db,
-		client:          &http.Client{Timeout: 30 * time.Second},
 		logger:          logger,
 		defaultInterval: defaultInterval,
 		dataKey:         dataKey,
 	}
+	if !allowPrivateSources() {
+		p.blockIP = isBlockedIP
+	}
+	p.client = p.newClient()
+	return p
+}
+
+// allowPrivateSources reports whether the SSRF guard is disabled. Default is
+// secure (guard on); only an explicit truthy env var turns it off.
+func allowPrivateSources() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CALDAV_ALLOW_PRIVATE_SOURCES"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// newClient builds the fetch client. The SSRF guard is enforced at two layers:
+//   - a dialer Control hook re-checks the concrete resolved IP on every dial,
+//     including each redirect hop, which also defeats DNS rebinding (the check
+//     runs on the actual address being connected to, not a name resolved
+//     earlier); and
+//   - CheckRedirect refuses a redirect whose target host resolves to a blocked
+//     address before the hop is even attempted.
+func (p *Poller) newClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	dialer.Control = func(_, address string, _ syscall.RawConn) error {
+		return p.checkDialAddr(address)
+	}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return p.checkHostAllowed(req.URL)
+	}
+	return client
+}
+
+// checkDialAddr blocks a dial to a resolved "ip:port" if the IP is private or
+// otherwise non-global. address here is post-DNS-resolution, so this is the
+// authoritative check.
+func (p *Poller) checkDialAddr(address string) error {
+	if p.blockIP == nil {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("refusing to dial non-IP address %q", host)
+	}
+	if p.blockIP(ip) {
+		return fmt.Errorf("refusing to fetch feed from blocked address %s", ip)
+	}
+	return nil
+}
+
+// checkHostAllowed resolves u's host and refuses it if any resolved address is
+// blocked. Used as a pre-flight for redirect targets.
+func (p *Poller) checkHostAllowed(u *url.URL) error {
+	if p.blockIP == nil || u == nil {
+		return nil
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		if p.blockIP(ip) {
+			return fmt.Errorf("refusing to fetch feed from blocked address %s", ip)
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return err
+	}
+	for _, ip := range ips {
+		if p.blockIP(ip) {
+			return fmt.Errorf("refusing to fetch feed from blocked address %s (%s)", host, ip)
+		}
+	}
+	return nil
+}
+
+// isBlockedIP reports whether an IP must not be fetched: loopback, link-local
+// (incl. 169.254.169.254 cloud metadata), unique-local/RFC1918 private,
+// unspecified, multicast, or anything else that is not a global unicast
+// address.
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip.IsPrivate() { // RFC1918 IPv4 and RFC4193 ULA IPv6
+		return true
+	}
+	return !ip.IsGlobalUnicast()
 }
 
 // Run sweeps due feeds every minute until ctx is cancelled. It waits a short

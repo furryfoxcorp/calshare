@@ -21,9 +21,9 @@ const maxResourceSize = 10 << 20 // 10 MiB
 
 // Backend implements caldav.Backend over the project's storage.
 type Backend struct {
-	db    *storage.DB
+	db     *storage.DB
 	prefix string
-	sched *scheduling.Scheduler // may be nil when scheduling is disabled
+	sched  *scheduling.Scheduler // may be nil when scheduling is disabled
 }
 
 // NewBackend builds a CalDAV backend. prefix is the URL prefix the handler is
@@ -276,12 +276,19 @@ func (b *Backend) PutCalendarObject(ctx context.Context, path string, cal *goica
 		return nil, webdav.NewHTTPError(http.StatusBadRequest, err)
 	}
 
-	existing, getErr := b.db.ObjectByHref(ctx, calRow.ID, p.object)
+	_, getErr := b.db.ObjectByHref(ctx, calRow.ID, p.object)
 	// A lookup error other than "not found" is a real failure, not an absence.
 	if getErr != nil && !errors.Is(getErr, storage.ErrNotFound) {
 		return nil, getErr
 	}
 	exists := getErr == nil
+
+	// ifMatchETag, when set, gates the write on a specific stored ETag. We hand
+	// it to PutObjectIfMatch so the compare-and-swap happens inside the write
+	// transaction; comparing existing.ETag here and then calling PutObject would
+	// leave a window for a concurrent writer to clobber (lost update).
+	var ifMatchETag string
+	haveIfMatchETag := false
 	switch {
 	case opts != nil && opts.IfNoneMatch.IsSet():
 		if exists {
@@ -291,18 +298,28 @@ func (b *Backend) PutCalendarObject(ctx context.Context, path string, cal *goica
 		if !exists {
 			return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, errors.New("resource does not exist"))
 		}
-		ok, err := opts.IfMatch.MatchETag(existing.ETag)
-		if err != nil {
-			return nil, webdav.NewHTTPError(http.StatusBadRequest, err)
-		}
-		if !ok {
-			return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, errors.New("etag mismatch"))
+		// "If-Match: *" requires only that the resource exists (checked above).
+		// A specific ETag is verified atomically by PutObjectIfMatch below.
+		if !opts.IfMatch.IsWildcard() {
+			etag, err := opts.IfMatch.ETag()
+			if err != nil {
+				return nil, webdav.NewHTTPError(http.StatusBadRequest, err)
+			}
+			ifMatchETag = etag
+			haveIfMatchETag = true
 		}
 	}
 
-	obj, err := b.db.PutObject(ctx, calRow.ID, p.object, blob)
+	var obj *storage.Object
+	if haveIfMatchETag {
+		obj, err = b.db.PutObjectIfMatch(ctx, calRow.ID, p.object, blob, ifMatchETag)
+	} else {
+		obj, err = b.db.PutObject(ctx, calRow.ID, p.object, blob)
+	}
 	if err != nil {
 		switch {
+		case errors.Is(err, storage.ErrPreconditionFailed):
+			return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, err)
 		case errors.Is(err, storage.ErrUIDConflict):
 			return nil, webdav.NewHTTPError(http.StatusConflict, err)
 		case errors.Is(err, storage.ErrComponentSwap):

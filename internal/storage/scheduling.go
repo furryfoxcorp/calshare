@@ -25,7 +25,11 @@ type AttendeeState struct {
 }
 
 // UpsertAttendeeState inserts or updates an attendee row keyed by
-// (object_id, email).
+// (object_id, email). On conflict it deliberately does NOT overwrite partstat:
+// re-running scheduling on a re-PUT or "resend invite" must preserve a status
+// an attendee already recorded (e.g. ACCEPTED) rather than reset it to the
+// default. A new attendee's initial partstat is set by the INSERT; the reply
+// path updates it via UpdateAttendeePartstatFromReply.
 func (db *DB) UpsertAttendeeState(ctx context.Context, a *AttendeeState) error {
 	var localID any
 	if a.LocalUserID != nil {
@@ -37,7 +41,7 @@ func (db *DB) UpsertAttendeeState(ctx context.Context, a *AttendeeState) error {
 			 local_user_id, schedule_status, last_updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(object_id, attendee_email) DO UPDATE SET
-			cn = excluded.cn, role = excluded.role, partstat = excluded.partstat,
+			cn = excluded.cn, role = excluded.role,
 			rsvp = excluded.rsvp, is_local_user = excluded.is_local_user,
 			local_user_id = excluded.local_user_id,
 			schedule_status = excluded.schedule_status,
@@ -97,6 +101,43 @@ func (db *DB) UpdateAttendeePartstat(ctx context.Context, objectID int64, email,
 		return ErrNotFound
 	}
 	return nil
+}
+
+// UpdateAttendeePartstatFromReply applies a participation status carried by an
+// inbound iTIP REPLY, enforcing RFC 5546 3.2.3 staleness: the reply is applied
+// only when its SEQUENCE is higher than the last applied reply's, or the
+// SEQUENCE is equal and its DTSTAMP is strictly newer. It records the applied
+// SEQUENCE/DTSTAMP for the next comparison. It returns applied=false with a nil
+// error when the reply is stale (and leaves the row untouched), and ErrNotFound
+// when no such attendee exists on the object.
+//
+// dtstamp is compared as the raw iCalendar value (basic UTC form, e.g.
+// "20260102T000000Z"), which is fixed-width and therefore sorts chronologically.
+func (db *DB) UpdateAttendeePartstatFromReply(ctx context.Context, objectID int64, email, partstat, scheduleStatus string, seq int, dtstamp string) (bool, error) {
+	email = normalizeEmail(email)
+	var exists int
+	if err := db.QueryRowContext(ctx,
+		"SELECT count(*) FROM attendee_state WHERE object_id = ? AND attendee_email = ?",
+		objectID, email).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists == 0 {
+		return false, ErrNotFound
+	}
+	res, err := db.ExecContext(ctx, `
+		UPDATE attendee_state
+		SET partstat = ?, schedule_status = ?, last_updated_at = ?,
+			last_reply_sequence = ?, last_reply_dtstamp = ?
+		WHERE object_id = ? AND attendee_email = ?
+			AND (? > last_reply_sequence
+				OR (? = last_reply_sequence AND ? > last_reply_dtstamp))`,
+		partstat, nullString(scheduleStatus), nowUTC(), seq, dtstamp,
+		objectID, email, seq, seq, dtstamp)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // InboxObject is a pending iTIP message in a user's scheduling Inbox.

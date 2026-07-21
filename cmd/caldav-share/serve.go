@@ -101,7 +101,9 @@ func runServe(cmd *cobra.Command) error {
 
 	mux := http.NewServeMux()
 	caldav.NewServer(db, "/dav", cfg.TrustProxyHeaders, sched).Register(mux)
-	share.NewServer(db).Register(mux)
+	shareSrv := share.NewServer(db)
+	shareSrv.SetTrustProxyHeaders(cfg.TrustProxyHeaders)
+	shareSrv.Register(mux)
 	webSrv := web.NewServer(db, sessions, auth, audit.New(db, logger), sched, dataKey, cfg.ExternalURL)
 	webSrv.SetTrustProxy(cfg.TrustProxyHeaders)
 	if pw := os.Getenv("CALDAV_DEV_LOGIN_PASSWORD"); pw != "" {

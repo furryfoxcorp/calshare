@@ -45,6 +45,46 @@ func TestInboxObjectOriginUserIDRoundTrips(t *testing.T) {
 	}
 }
 
+func TestUpdateAttendeePartstatFromReplyStaleness(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	owner, _ := db.UpsertUserOnLogin(ctx, "sub-owner2", "owner2@example.com", "Owner")
+	cal, _ := db.CreateCalendar(ctx, &Calendar{UserID: owner.ID, DisplayName: "Home"})
+	obj, _ := db.PutObject(ctx, cal.ID, "meet.ics",
+		[]byte("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"))
+	if err := db.UpsertAttendeeState(ctx, &AttendeeState{
+		ObjectID: obj.ID, Email: "a@example.com", Partstat: "NEEDS-ACTION",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown attendee -> ErrNotFound.
+	if _, err := db.UpdateAttendeePartstatFromReply(ctx, obj.ID, "ghost@example.com", "ACCEPTED", "2.0", 0, "20260101T000000Z"); err == nil {
+		t.Fatal("expected ErrNotFound for unknown attendee")
+	}
+
+	// First reply (SEQ 1) applies.
+	if ok, err := db.UpdateAttendeePartstatFromReply(ctx, obj.ID, "a@example.com", "DECLINED", "2.0", 1, "20260102T000000Z"); err != nil || !ok {
+		t.Fatalf("first reply: ok=%v err=%v, want applied", ok, err)
+	}
+	// Lower SEQ is ignored even with a later DTSTAMP.
+	if ok, err := db.UpdateAttendeePartstatFromReply(ctx, obj.ID, "a@example.com", "ACCEPTED", "2.0", 0, "20260103T000000Z"); err != nil || ok {
+		t.Fatalf("stale SEQ: ok=%v err=%v, want ignored", ok, err)
+	}
+	// Equal SEQ with equal DTSTAMP is ignored.
+	if ok, _ := db.UpdateAttendeePartstatFromReply(ctx, obj.ID, "a@example.com", "ACCEPTED", "2.0", 1, "20260102T000000Z"); ok {
+		t.Fatal("equal SEQ+DTSTAMP should be ignored")
+	}
+	// Equal SEQ with newer DTSTAMP supersedes.
+	if ok, err := db.UpdateAttendeePartstatFromReply(ctx, obj.ID, "a@example.com", "ACCEPTED", "2.0", 1, "20260104T000000Z"); err != nil || !ok {
+		t.Fatalf("newer DTSTAMP: ok=%v err=%v, want applied", ok, err)
+	}
+	states, _ := db.AttendeesForObject(ctx, obj.ID)
+	if states[0].Partstat != "ACCEPTED" {
+		t.Fatalf("final partstat = %q, want ACCEPTED", states[0].Partstat)
+	}
+}
+
 // TestDueIMIPSubSecondOrdering proves the timestamp comparison is
 // chronologically correct even across a whole-second/fractional-second
 // boundary, which the previous variable-width RFC3339Nano storage got wrong
