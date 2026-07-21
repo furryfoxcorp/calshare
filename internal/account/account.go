@@ -1,0 +1,111 @@
+// Package account orchestrates user account lifecycle operations that span more
+// than one storage call: deactivate, restore, and purge. The web handlers, the
+// CLI, and the background sweep all go through here so the guardrails and the
+// pre-purge CANCEL step live in exactly one place.
+package account
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/furryfoxcorp/calshare/internal/scheduling"
+	"github.com/furryfoxcorp/calshare/internal/storage"
+)
+
+// GracePeriod is how long a self-service deactivation waits before the sweep
+// hard-purges the account. An admin can restore within this window.
+const GracePeriod = 30 * 24 * time.Hour
+
+var (
+	// ErrLastAdmin blocks removing the only remaining administrator.
+	ErrLastAdmin = errors.New("account: cannot remove the last admin")
+	// ErrSelfPurge blocks an admin from purging their own account.
+	ErrSelfPurge = errors.New("account: an admin cannot purge their own account")
+)
+
+// Service performs account lifecycle operations.
+type Service struct {
+	db    *storage.DB
+	sched *scheduling.Scheduler // may be nil when scheduling is disabled
+	log   *slog.Logger          // may be nil
+}
+
+// New builds a Service. sched and log may be nil.
+func New(db *storage.DB, sched *scheduling.Scheduler, log *slog.Logger) *Service {
+	return &Service{db: db, sched: sched, log: log}
+}
+
+// Deactivate blocks a user's access reversibly. selfService arms the auto-purge
+// timer (GracePeriod from now); an admin-initiated deactivate leaves it unset.
+func (s *Service) Deactivate(ctx context.Context, target *storage.User, selfService bool) error {
+	if last, err := s.db.IsLastAdmin(ctx, target.ID); err != nil {
+		return err
+	} else if last {
+		return ErrLastAdmin
+	}
+	var purgeAfter *time.Time
+	if selfService {
+		t := time.Now().UTC().Add(GracePeriod)
+		purgeAfter = &t
+	}
+	return s.db.DeactivateUser(ctx, target.ID, purgeAfter)
+}
+
+// Restore reverses a deactivation.
+func (s *Service) Restore(ctx context.Context, target *storage.User) error {
+	return s.db.RestoreUser(ctx, target.ID)
+}
+
+// Purge irreversibly deletes a user. actor is the user performing the purge (nil
+// for the system sweep). It refuses to remove the last admin or to let an admin
+// purge themselves, sends best-effort CANCELs for the target's organized events,
+// then deletes the row.
+func (s *Service) Purge(ctx context.Context, target, actor *storage.User) error {
+	if last, err := s.db.IsLastAdmin(ctx, target.ID); err != nil {
+		return err
+	} else if last {
+		return ErrLastAdmin
+	}
+	if actor != nil && actor.ID == target.ID {
+		return ErrSelfPurge
+	}
+	s.cancelOrganizedEvents(ctx, target)
+	return s.db.PurgeUser(ctx, target.ID)
+}
+
+// cancelOrganizedEvents enqueues CANCEL for every scheduled event the target
+// organizes so attendees are notified before the events are deleted. Best
+// effort: failures are logged, not fatal, and depend on SMTP being configured.
+func (s *Service) cancelOrganizedEvents(ctx context.Context, target *storage.User) {
+	if s.sched == nil {
+		return
+	}
+	cals, err := s.db.CalendarsForUser(ctx, target.ID)
+	if err != nil {
+		s.warn("list calendars for purge cancel", err)
+		return
+	}
+	for i := range cals {
+		objs, err := s.db.ListObjects(ctx, cals[i].ID)
+		if err != nil {
+			s.warn("list objects for purge cancel", err)
+			continue
+		}
+		for j := range objs {
+			if !objs[j].HasScheduling {
+				continue
+			}
+			if err := s.sched.OnDelete(ctx, &objs[j], target); err != nil {
+				s.warn("enqueue cancel for purge", err)
+			}
+		}
+	}
+}
+
+func (s *Service) warn(msg string, err error) {
+	if s.log != nil {
+		s.log.Warn(msg, "err", err)
+	}
+}
