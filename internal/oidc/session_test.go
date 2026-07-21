@@ -103,6 +103,51 @@ func TestRequireUserRedirectsWithoutSession(t *testing.T) {
 	}
 }
 
+func TestSessionClientIPTrustProxy(t *testing.T) {
+	db, u := newDB(t)
+
+	// Trust disabled (default): a forged X-Forwarded-For header is ignored and
+	// the recorded IP comes from RemoteAddr.
+	m := NewManager(db, []byte("0123456789abcdef0123456789abcdef"), false)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "10.0.0.5:4321"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if err := m.StartSession(rec, req, u.ID); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	if ip := sessionIPFromCookie(t, m, rec); ip != "10.0.0.5:4321" {
+		t.Errorf("trust disabled: recorded IP = %q, want RemoteAddr 10.0.0.5:4321", ip)
+	}
+
+	// Trust enabled: the forged header is honored.
+	m.SetTrustProxy(true)
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest("GET", "/", nil)
+	req2.RemoteAddr = "10.0.0.5:4321"
+	req2.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if err := m.StartSession(rec2, req2, u.ID); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	if ip := sessionIPFromCookie(t, m, rec2); ip != "1.2.3.4" {
+		t.Errorf("trust enabled: recorded IP = %q, want XFF 1.2.3.4", ip)
+	}
+}
+
+func sessionIPFromCookie(t *testing.T, m *Manager, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	cookie := rec.Result().Cookies()[0]
+	id, ok := verifyValue(m.key, cookie.Value)
+	if !ok {
+		t.Fatalf("could not verify session cookie")
+	}
+	sess, err := m.db.SessionByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("SessionByID: %v", err)
+	}
+	return sess.ClientIP
+}
+
 func TestClearSessionLogsOut(t *testing.T) {
 	db, u := newDB(t)
 	m := NewManager(db, []byte("0123456789abcdef0123456789abcdef"), false)

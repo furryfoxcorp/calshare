@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -76,10 +78,7 @@ func (a *Authenticator) LoginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	verifier := oauth2.GenerateVerifier()
 
-	redirectTo := r.URL.Query().Get("next")
-	if !strings.HasPrefix(redirectTo, "/") {
-		redirectTo = "/"
-	}
+	redirectTo := safeRedirectTarget(r.URL.Query().Get("next"))
 
 	flow := storage.OIDCFlow{State: state, CodeVerifier: verifier, Nonce: nonce, RedirectTo: redirectTo}
 	if err := a.db.CreateOIDCFlow(r.Context(), flow, 10*time.Minute); err != nil {
@@ -149,6 +148,10 @@ func (a *Authenticator) Callback(w http.ResponseWriter, r *http.Request) {
 
 	user, err := a.db.UpsertUserOnLogin(r.Context(), claims.Sub, claims.Email, name)
 	if err != nil {
+		if errors.Is(err, storage.ErrEmailTaken) {
+			http.Error(w, "this email address is already linked to a different account", http.StatusConflict)
+			return
+		}
 		http.Error(w, "could not sign you in", http.StatusInternalServerError)
 		return
 	}
@@ -171,6 +174,31 @@ func (a *Authenticator) Callback(w http.ResponseWriter, r *http.Request) {
 func (a *Authenticator) Logout(w http.ResponseWriter, r *http.Request) {
 	a.sessions.ClearSession(w, r)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// safeRedirectTarget returns next only when it is a genuine local path, and
+// falls back to "/" otherwise. It rejects protocol-relative ("//evil.com"),
+// backslash ("/\evil.com"), and absolute ("http://evil.com") URLs that a
+// browser would treat as off-site, guarding the post-login redirect against
+// open-redirect abuse.
+func safeRedirectTarget(next string) string {
+	if next == "" {
+		return "/"
+	}
+	// Must be a rooted path, and must not begin with "//" or "/\" which browsers
+	// interpret as a scheme-relative (off-site) URL. Any backslash is rejected.
+	if !strings.HasPrefix(next, "/") ||
+		strings.HasPrefix(next, "//") ||
+		strings.HasPrefix(next, "/\\") ||
+		strings.ContainsRune(next, '\\') {
+		return "/"
+	}
+	// Parse and require a purely local reference (no host, no scheme).
+	u, err := url.Parse(next)
+	if err != nil || u.Host != "" || u.Scheme != "" {
+		return "/"
+	}
+	return next
 }
 
 // randToken returns a URL-safe random token (about 144 bits of entropy).

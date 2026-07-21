@@ -13,6 +13,14 @@ import (
 var (
 	ErrUIDConflict  = errors.New("storage: UID already exists at a different href")
 	ErrComponentSwap = errors.New("storage: cannot change component type of an existing resource")
+	// ErrUIDChanged is returned when an update to an existing resource carries a
+	// different UID than the one already stored at that href. RFC 4791 requires
+	// the UID to remain stable for the life of a resource.
+	ErrUIDChanged = errors.New("storage: cannot change UID of an existing resource")
+	// ErrPreconditionFailed is returned by PutObjectIfMatch when the caller's
+	// expected ETag does not match the ETag currently stored at the href (or the
+	// resource no longer exists). It maps to a 412 Precondition Failed.
+	ErrPreconditionFailed = errors.New("storage: ETag precondition failed")
 )
 
 // Object mirrors a row in the objects table.
@@ -39,6 +47,26 @@ type Object struct {
 // calendar's sync sequence, all in one transaction. It returns the stored
 // object.
 func (db *DB) PutObject(ctx context.Context, calendarID int64, href string, blob []byte) (*Object, error) {
+	return db.putObject(ctx, calendarID, href, blob, nil)
+}
+
+// PutObjectIfMatch behaves like PutObject but performs an atomic ETag
+// compare-and-swap: expectedETag is checked against the ETag currently stored
+// at (calendarID, href) inside the same transaction as the write. If they do
+// not match (or the resource no longer exists) it returns ErrPreconditionFailed
+// and writes nothing, so two concurrent If-Match PUTs cannot both succeed and
+// clobber one another (the lost-update problem).
+//
+// expectedETag is the opaque ETag value the caller previously read (without
+// surrounding quotes). Callers that do not have an If-Match precondition should
+// use PutObject.
+func (db *DB) PutObjectIfMatch(ctx context.Context, calendarID int64, href string, blob []byte, expectedETag string) (*Object, error) {
+	return db.putObject(ctx, calendarID, href, blob, &expectedETag)
+}
+
+// putObject is the shared implementation. When expectETag is non-nil the write
+// is gated on the current ETag matching it (an ETag compare-and-swap).
+func (db *DB) putObject(ctx context.Context, calendarID int64, href string, blob []byte, expectETag *string) (*Object, error) {
 	parsed, err := ical.Parse(blob)
 	if err != nil {
 		return nil, err
@@ -62,20 +90,34 @@ func (db *DB) PutObject(ctx context.Context, calendarID int64, href string, blob
 		return nil, err
 	}
 
-	// Detect an existing row at this href to enforce no component-type swap and
-	// to choose insert vs update.
+	// Detect an existing row at this href to enforce the no-component-swap and
+	// stable-UID rules, run the optional ETag precondition, and choose insert
+	// vs update.
 	var existingID int64
-	var existingType string
+	var existingType, existingUID, existingETag string
 	var createdAt string
 	err = tx.QueryRowContext(ctx,
-		"SELECT id, component_type, created_at FROM objects WHERE calendar_id = ? AND href = ?",
-		calendarID, href).Scan(&existingID, &existingType, &createdAt)
+		"SELECT id, component_type, uid, etag, created_at FROM objects WHERE calendar_id = ? AND href = ?",
+		calendarID, href).Scan(&existingID, &existingType, &existingUID, &existingETag, &createdAt)
 	exists := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	// ETag compare-and-swap: the caller's expectation must match what is stored
+	// right now, inside this transaction, so a concurrent writer cannot slip in
+	// between a read-etag and this write.
+	if expectETag != nil {
+		if !exists || existingETag != *expectETag {
+			return nil, ErrPreconditionFailed
+		}
+	}
 	if exists && existingType != parsed.ComponentType {
 		return nil, ErrComponentSwap
+	}
+	// The UID is the sync identity of a resource and keys attendee_state, so an
+	// update must not silently rewrite it (RFC 4791).
+	if exists && existingUID != parsed.UID {
+		return nil, ErrUIDChanged
 	}
 
 	now := nowUTC()

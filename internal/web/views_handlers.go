@@ -170,7 +170,13 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v.Name = strings.TrimSpace(r.FormValue("name"))
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		// Consistent with create: a view must keep a non-empty name.
+		http.Error(w, "name is required", http.StatusBadRequest)
+		return
+	}
+	v.Name = name
 	v.Preset = r.FormValue("preset")
 	v.BusyLabel = strings.TrimSpace(r.FormValue("busy_label"))
 	if v.BusyLabel == "" {

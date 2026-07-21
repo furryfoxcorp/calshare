@@ -135,7 +135,7 @@ func (db *DB) CreateInboxObject(ctx context.Context, o *InboxObject) error {
 // InboxForUser lists pending Inbox messages for a user.
 func (db *DB) InboxForUser(ctx context.Context, userID int64) ([]InboxObject, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, user_id, href, etag, ical_blob, itip_method, uid, origin_email, created_at
+		SELECT id, user_id, href, etag, ical_blob, itip_method, uid, origin_user_id, origin_email, created_at
 		FROM schedule_inbox_objects WHERE user_id = ? ORDER BY id DESC`, userID)
 	if err != nil {
 		return nil, err
@@ -144,10 +144,14 @@ func (db *DB) InboxForUser(ctx context.Context, userID int64) ([]InboxObject, er
 	var out []InboxObject
 	for rows.Next() {
 		var o InboxObject
+		var originID sql.NullInt64
 		var origin sql.NullString
 		var created string
-		if err := rows.Scan(&o.ID, &o.UserID, &o.Href, &o.ETag, &o.Blob, &o.Method, &o.UID, &origin, &created); err != nil {
+		if err := rows.Scan(&o.ID, &o.UserID, &o.Href, &o.ETag, &o.Blob, &o.Method, &o.UID, &originID, &origin, &created); err != nil {
 			return nil, err
+		}
+		if originID.Valid {
+			o.OriginUserID = &originID.Int64
 		}
 		o.OriginEmail = origin.String
 		o.CreatedAt = parseTime(created)
@@ -191,7 +195,7 @@ func (db *DB) EnqueueIMIP(ctx context.Context, m *IMIPMessage) (int64, error) {
 			 uid, body_blob, status, attempt_count, next_attempt_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
 		objID, m.FromUserID, m.ToAddress, m.Method, m.MessageID, nullString(m.InReplyTo),
-		m.UID, m.Body, nowUTC(), nowUTC())
+		m.UID, m.Body, fmtTS(time.Now()), nowUTC())
 	if err != nil {
 		return 0, err
 	}
@@ -207,7 +211,7 @@ func (db *DB) DueIMIP(ctx context.Context, now time.Time, limit int) ([]IMIPMess
 		FROM imip_outbound_queue
 		WHERE status IN ('pending','failed_retry')
 			AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-		ORDER BY id LIMIT ?`, now.UTC().Format(time.RFC3339Nano), limit)
+		ORDER BY id LIMIT ?`, fmtTS(now), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +246,7 @@ func (db *DB) MarkIMIPSent(ctx context.Context, id int64) error {
 func (db *DB) MarkIMIPRetry(ctx context.Context, id int64, next time.Time, errStr string) error {
 	_, err := db.ExecContext(ctx,
 		"UPDATE imip_outbound_queue SET status = 'failed_retry', attempt_count = attempt_count + 1, next_attempt_at = ?, last_error = ? WHERE id = ?",
-		next.UTC().Format(time.RFC3339Nano), errStr, id)
+		fmtTS(next), errStr, id)
 	return err
 }
 

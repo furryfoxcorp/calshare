@@ -32,6 +32,7 @@ type Server struct {
 	dev         *devLogin
 	dataKey     []byte
 	externalURL string
+	trustProxy  bool
 	pages       map[string]*template.Template
 	login       *template.Template
 	partials    *template.Template
@@ -80,6 +81,11 @@ func NewServer(db *storage.DB, sessions *oidc.Manager, auth *oidc.Authenticator,
 		partials:    template.Must(template.New("").Funcs(funcs).ParseFS(tmplFS, "templates/partials.html")),
 	}
 }
+
+// SetTrustProxy controls whether X-Forwarded-For is honored when recording the
+// client IP for audit events. Enable it only when the server sits behind a
+// trusted reverse proxy that sets the header, otherwise clients can spoof it.
+func (s *Server) SetTrustProxy(trust bool) { s.trustProxy = trust }
 
 // page is the data envelope passed to every full-page template.
 type page struct {
@@ -170,16 +176,20 @@ func (s *Server) audited(r *http.Request, event, targetKind string, targetID int
 	}
 	s.audit.Record(r.Context(), audit.Entry{
 		ActorUserID: actor, ActorKind: kind, Event: event,
-		TargetKind: targetKind, TargetID: tid, ClientIP: webClientIP(r), Metadata: meta,
+		TargetKind: targetKind, TargetID: tid, ClientIP: webClientIP(r, s.trustProxy), Metadata: meta,
 	})
 }
 
-func webClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := indexByteWeb(xff, ','); i >= 0 {
-			return trimSpaceWeb(xff[:i])
+// webClientIP returns the best guess at the client address, honoring
+// X-Forwarded-For only when the server is configured to trust proxy headers.
+func webClientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if i := indexByteWeb(xff, ','); i >= 0 {
+				return trimSpaceWeb(xff[:i])
+			}
+			return trimSpaceWeb(xff)
 		}
-		return trimSpaceWeb(xff)
 	}
 	return r.RemoteAddr
 }

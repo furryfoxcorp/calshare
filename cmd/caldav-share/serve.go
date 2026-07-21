@@ -77,6 +77,7 @@ func runServe(cmd *cobra.Command) error {
 	}
 	secure := strings.HasPrefix(cfg.ExternalURL, "https://")
 	sessions := oidc.NewManager(db, sessionKey, secure)
+	sessions.SetTrustProxy(cfg.TrustProxyHeaders)
 
 	var auth *oidc.Authenticator
 	a, authErr := oidc.New(cmd.Context(), db, sessions, oidc.Config{
@@ -102,6 +103,7 @@ func runServe(cmd *cobra.Command) error {
 	caldav.NewServer(db, "/dav", cfg.TrustProxyHeaders, sched).Register(mux)
 	share.NewServer(db).Register(mux)
 	webSrv := web.NewServer(db, sessions, auth, audit.New(db, logger), sched, dataKey, cfg.ExternalURL)
+	webSrv.SetTrustProxy(cfg.TrustProxyHeaders)
 	if pw := os.Getenv("CALDAV_DEV_LOGIN_PASSWORD"); pw != "" {
 		webSrv.EnableDevLogin(os.Getenv("CALDAV_DEV_LOGIN_EMAIL"), pw)
 		logger.Warn("development login is ENABLED; never use this in production")
@@ -116,6 +118,10 @@ func runServe(cmd *cobra.Command) error {
 
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Periodically purge expired sessions and abandoned OIDC login flows so
+	// those tables (and the PKCE verifiers/nonces they hold) don't grow forever.
+	go reapExpired(ctx, db, logger)
 
 	// Poll external ICS feeds in the background.
 	go sources.New(db, cfg.ICSDefaultPollInterval, dataKey, logger).Run(ctx)
@@ -156,6 +162,28 @@ func runServe(cmd *cobra.Command) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)
+	}
+}
+
+// reapExpired periodically deletes expired sessions and OIDC flow rows until
+// the context is cancelled. It runs an initial sweep on startup.
+func reapExpired(ctx context.Context, db *storage.DB, logger *slog.Logger) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		if n, err := db.PurgeExpired(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("purge expired rows failed", "err", err)
+		} else if n > 0 {
+			logger.Debug("purged expired rows", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 

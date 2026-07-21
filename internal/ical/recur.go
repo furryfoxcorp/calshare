@@ -24,24 +24,55 @@ func (r Range) Contains(t time.Time) bool {
 // RRULE value without the "RRULE:" prefix (for example
 // "FREQ=WEEKLY;COUNT=5"), and exdates lists instants to exclude. The result
 // is sorted ascending.
+//
+// It is a convenience wrapper over ExpandSeries with no RDATE instants.
 func ExpandRRULE(dtstart time.Time, rruleProp string, exdates []time.Time, window Range) ([]time.Time, error) {
-	// Parse in the series' own location so a floating UNTIL (one without a
-	// trailing Z, which real clients emit for zoned events) resolves in that
-	// zone rather than UTC, which would clip the last occurrences.
-	opt, err := rrule.StrToROptionInLocation(rruleProp, dtstart.Location())
-	if err != nil {
-		return nil, err
-	}
-	opt.Dtstart = dtstart
-	r, err := rrule.NewRRule(*opt)
-	if err != nil {
-		return nil, err
-	}
+	return ExpandSeries(dtstart, rruleProp, exdates, nil, window)
+}
 
+// buildSet assembles an rrule.Set from an optional RRULE, explicit RDATE
+// instants, and EXDATE exclusions. When rruleProp is empty the series has no
+// recurrence rule, so dtstart itself is added as an RDATE (the single master
+// instance) alongside any explicit RDATEs.
+func buildSet(dtstart time.Time, rruleProp string, exdates, rdates []time.Time) (*rrule.Set, error) {
 	set := &rrule.Set{}
-	set.RRule(r)
+	set.DTStart(dtstart)
+	if rruleProp != "" {
+		// Parse in the series' own location so a floating UNTIL (one without a
+		// trailing Z, which real clients emit for zoned events) resolves in that
+		// zone rather than UTC, which would clip the last occurrences.
+		opt, err := rrule.StrToROptionInLocation(rruleProp, dtstart.Location())
+		if err != nil {
+			return nil, err
+		}
+		opt.Dtstart = dtstart
+		r, err := rrule.NewRRule(*opt)
+		if err != nil {
+			return nil, err
+		}
+		set.RRule(r)
+	} else {
+		// Without an RRULE the master DTSTART is itself an occurrence.
+		set.RDate(dtstart)
+	}
+	for _, rd := range rdates {
+		set.RDate(rd)
+	}
 	for _, ex := range exdates {
 		set.ExDate(ex)
+	}
+	return set, nil
+}
+
+// ExpandSeries expands a recurrence set that may combine an RRULE (rruleProp,
+// which may be empty), explicit RDATE instants, and EXDATE exclusions, and
+// returns the start instants within window, sorted ascending. When rruleProp
+// is empty the master dtstart is included as an occurrence along with any
+// RDATEs.
+func ExpandSeries(dtstart time.Time, rruleProp string, exdates, rdates []time.Time, window Range) ([]time.Time, error) {
+	set, err := buildSet(dtstart, rruleProp, exdates, rdates)
+	if err != nil {
+		return nil, err
 	}
 
 	// Between is inclusive on both ends; our Range is half-open, so filter the
@@ -54,4 +85,19 @@ func ExpandRRULE(dtstart time.Time, rruleProp string, exdates []time.Time, windo
 		}
 	}
 	return out, nil
+}
+
+// firstOccurrence returns the earliest occurrence of the series at or after
+// dtstart, honoring EXDATE exclusions and RDATE additions. The bool is false
+// when the series has no resolvable occurrence.
+func firstOccurrence(dtstart time.Time, rruleProp string, exdates, rdates []time.Time) (time.Time, bool) {
+	set, err := buildSet(dtstart, rruleProp, exdates, rdates)
+	if err != nil {
+		return time.Time{}, false
+	}
+	t := set.After(dtstart.Add(-time.Second), true)
+	if t.IsZero() {
+		return time.Time{}, false
+	}
+	return t, true
 }

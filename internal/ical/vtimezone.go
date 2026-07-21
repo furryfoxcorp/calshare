@@ -94,15 +94,20 @@ func vtimezoneFor(name string) (*goical.Component, error) {
 	vtz.Props.SetText("TZID", name)
 
 	transitions := detectTransitions(loc)
-	if len(transitions) == 0 {
-		// Fixed-offset zone: one STANDARD subcomponent with the constant
-		// offset, anchored at the epoch.
-		_, offset := time.Date(1970, 1, 1, 0, 0, 0, 0, loc).Zone()
+	if len(transitions) == 0 || !currentlyObservesDST(loc) {
+		// Either a fixed-offset zone, or a zone that abolished DST within the
+		// lookback window (e.g. America/Mexico_City, Asia/Tehran). Emit a single
+		// STANDARD subcomponent with the offset currently in effect. Sampling at
+		// a representative current instant (not the Unix epoch) avoids emitting
+		// decades-stale offsets such as Asia/Singapore +0730 or
+		// Pacific/Kiritimati -1040, and avoids projecting an abolished DST rule
+		// into future event dates.
+		ref := time.Now()
+		nm, offset := ref.In(loc).Zone()
 		std := goical.NewComponent("STANDARD")
 		setRaw(std, "DTSTART", "19700101T000000")
 		setRaw(std, "TZOFFSETFROM", formatOffset(offset))
 		setRaw(std, "TZOFFSETTO", formatOffset(offset))
-		nm, _ := time.Date(1970, 1, 1, 0, 0, 0, 0, loc).Zone()
 		std.Props.SetText("TZNAME", nm)
 		vtz.Children = append(vtz.Children, std)
 		vtzCache[name] = vtz
@@ -143,6 +148,21 @@ type transition struct {
 	offsetTo   int       // seconds east of UTC after
 	isDST      bool      // whether the zone is in DST after the change
 	name       string    // zone abbreviation after the change
+}
+
+// currentlyObservesDST reports whether the zone still changes its offset over
+// the year going forward from now. A zone that abolished daylight saving (so
+// its offset is constant over the coming year) reports false, which keeps a
+// stale DAYLIGHT rule from being projected onto future events.
+func currentlyObservesDST(loc *time.Location) bool {
+	now := time.Now()
+	_, base := now.In(loc).Zone()
+	for m := 1; m <= 12; m++ {
+		if _, off := now.AddDate(0, m, 0).In(loc).Zone(); off != base {
+			return true
+		}
+	}
+	return false
 }
 
 // detectTransitions samples a window around the present and binary-searches for

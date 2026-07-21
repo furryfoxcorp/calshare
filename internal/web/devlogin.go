@@ -1,6 +1,7 @@
 package web
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 )
@@ -34,7 +35,8 @@ func (s *Server) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 	if email == "" {
 		email = s.dev.email
 	}
-	if r.FormValue("password") != s.dev.password || !strings.EqualFold(email, s.dev.email) {
+	passOK := subtle.ConstantTimeCompare([]byte(r.FormValue("password")), []byte(s.dev.password)) == 1
+	if !passOK || !strings.EqualFold(email, s.dev.email) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = s.login.ExecuteTemplate(w, "login.html", struct {
 			Error    string

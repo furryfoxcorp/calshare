@@ -3,10 +3,16 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
+
+// dummyHash is a valid bcrypt hash used to spend a comparable amount of CPU on
+// the authentication miss paths (unknown email, or a user with no app
+// passwords), so response timing does not reveal whether an account exists.
+var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("account-enumeration-timing-equalizer"), bcrypt.DefaultCost)
 
 // AppPassword mirrors a row in app_passwords. The cleartext is never stored.
 type AppPassword struct {
@@ -74,6 +80,12 @@ func (db *DB) AppPasswordsForUser(ctx context.Context, userID int64) ([]AppPassw
 func (db *DB) MatchAppPassword(ctx context.Context, email, cleartext string) (*User, *AppPassword, error) {
 	user, err := db.UserByEmail(ctx, email)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// Spend a comparable amount of work as the match path so an unknown
+			// email cannot be distinguished from a known one by response timing.
+			bcrypt.CompareHashAndPassword(dummyHash, []byte(cleartext))
+			return nil, nil, ErrNotFound
+		}
 		return nil, nil, err
 	}
 	rows, err := db.QueryContext(ctx,
@@ -85,12 +97,14 @@ func (db *DB) MatchAppPassword(ctx context.Context, email, cleartext string) (*U
 	defer rows.Close()
 	var matchID int64
 	found := false
+	compared := false
 	for rows.Next() {
 		var id int64
 		var hash string
 		if err := rows.Scan(&id, &hash); err != nil {
 			return nil, nil, err
 		}
+		compared = true
 		if bcrypt.CompareHashAndPassword([]byte(hash), []byte(cleartext)) == nil {
 			matchID = id
 			found = true
@@ -101,6 +115,12 @@ func (db *DB) MatchAppPassword(ctx context.Context, email, cleartext string) (*U
 		return nil, nil, err
 	}
 	if !found {
+		// A user with zero (or only revoked) app passwords does no bcrypt work
+		// above; run one dummy comparison so its timing matches the has-passwords
+		// miss.
+		if !compared {
+			bcrypt.CompareHashAndPassword(dummyHash, []byte(cleartext))
+		}
 		return nil, nil, ErrNotFound
 	}
 	return user, &AppPassword{ID: matchID, UserID: user.ID}, nil

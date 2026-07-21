@@ -20,20 +20,28 @@ const userCtxKey ctxKey = iota
 
 // Manager creates, validates, and clears web sessions.
 type Manager struct {
-	db     *storage.DB
-	key    []byte
-	secure bool
+	db         *storage.DB
+	key        []byte
+	secure     bool
+	trustProxy bool
 }
 
 // NewManager builds a session manager. key signs the cookie; secure marks the
-// cookie Secure (set false only for local plaintext testing).
+// cookie Secure (set false only for local plaintext testing). X-Forwarded-For
+// is not trusted by default; enable it with SetTrustProxy when running behind a
+// trusted reverse proxy.
 func NewManager(db *storage.DB, key []byte, secure bool) *Manager {
 	return &Manager{db: db, key: key, secure: secure}
 }
 
+// SetTrustProxy controls whether X-Forwarded-For is honored when recording the
+// client IP for sessions. Enable it only when the server sits behind a trusted
+// reverse proxy that sets the header, otherwise clients can spoof it.
+func (m *Manager) SetTrustProxy(trust bool) { m.trustProxy = trust }
+
 // StartSession creates a session for userID and writes the cookie.
 func (m *Manager) StartSession(w http.ResponseWriter, r *http.Request, userID int64) error {
-	sess, err := m.db.CreateSession(r.Context(), userID, SessionTTL, r.UserAgent(), clientIP(r))
+	sess, err := m.db.CreateSession(r.Context(), userID, SessionTTL, r.UserAgent(), clientIP(r, m.trustProxy))
 	if err != nil {
 		return err
 	}
@@ -85,7 +93,7 @@ func (m *Manager) lookup(r *http.Request) (*storage.User, bool) {
 	if err != nil {
 		return nil, false
 	}
-	_ = m.db.TouchSession(r.Context(), id, SessionTTL, clientIP(r))
+	_ = m.db.TouchSession(r.Context(), id, SessionTTL, clientIP(r, m.trustProxy))
 	return user, true
 }
 
@@ -123,12 +131,17 @@ func UserFromContext(ctx context.Context) (*storage.User, bool) {
 	return u, ok
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := indexByte(xff, ','); i >= 0 {
-			return trim(xff[:i])
+// clientIP returns the best guess at the client address, honoring
+// X-Forwarded-For only when the server is configured to trust proxy headers.
+func clientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			// First entry is the original client.
+			if i := indexByte(xff, ','); i >= 0 {
+				return trim(xff[:i])
+			}
+			return trim(xff)
 		}
-		return trim(xff)
 	}
 	return r.RemoteAddr
 }

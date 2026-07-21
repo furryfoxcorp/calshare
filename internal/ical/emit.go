@@ -81,14 +81,16 @@ func ETag(blob []byte) string {
 }
 
 // Canonicalize parses and re-emits a body into the server's canonical form
-// (PRODID injected, line folding normalized, all properties preserved). The
-// mutated flag reports whether the canonical form differs from the input, so
-// callers can decide whether to omit the ETag on a PUT response.
+// (PRODID and VERSION injected, all properties preserved). It uses go-ical's
+// encoder directly and does NOT apply the line folding that Emit does, so its
+// output is not guaranteed to be folded to 75 octets. The mutated flag reports
+// whether the canonical form differs from the input, so callers can decide
+// whether to omit the ETag on a PUT response.
 //
 // Canonicalize is idempotent: feeding its own output back in returns
 // mutated=false.
 func Canonicalize(blob []byte) (out []byte, mutated bool, err error) {
-	cal, err := goical.NewDecoder(bytes.NewReader(blob)).Decode()
+	cal, err := decodeCalendar(blob)
 	if err != nil {
 		return nil, false, fmt.Errorf("ical: decode: %w", err)
 	}

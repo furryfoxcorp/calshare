@@ -39,8 +39,8 @@ func (db *DB) CreateSession(ctx context.Context, userID int64, ttl time.Duration
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO sessions (id, user_id, created_at, expires_at, last_seen_at, user_agent, client_ip)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		id, userID, now.Format(time.RFC3339Nano), exp.Format(time.RFC3339Nano),
-		now.Format(time.RFC3339Nano), nullString(userAgent), nullString(ip))
+		id, userID, fmtTS(now), fmtTS(exp),
+		fmtTS(now), nullString(userAgent), nullString(ip))
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +78,7 @@ func (db *DB) TouchSession(ctx context.Context, id string, ttl time.Duration, ip
 	now := time.Now().UTC()
 	_, err := db.ExecContext(ctx,
 		"UPDATE sessions SET expires_at = ?, last_seen_at = ?, client_ip = ? WHERE id = ?",
-		now.Add(ttl).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), nullString(ip), id)
+		fmtTS(now.Add(ttl)), fmtTS(now), nullString(ip), id)
 	return err
 }
 
@@ -90,11 +90,44 @@ func (db *DB) DeleteSession(ctx context.Context, id string) error {
 
 // DeleteExpiredSessions purges sessions past their expiry.
 func (db *DB) DeleteExpiredSessions(ctx context.Context) (int64, error) {
-	res, err := db.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at < ?", time.Now().UTC().Format(time.RFC3339Nano))
+	res, err := db.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at < ?", fmtTS(time.Now()))
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// PurgeExpiredSessions deletes every session whose expiry is in the past and
+// returns the number removed. It is an exported reaper a background loop can
+// invoke on an interval; without it the sessions table grows unbounded.
+func (db *DB) PurgeExpiredSessions(ctx context.Context) (int64, error) {
+	return db.DeleteExpiredSessions(ctx)
+}
+
+// PurgeExpiredOIDCFlows deletes login-flow rows whose expiry is in the past and
+// returns the number removed. TakeOIDCFlow consumes flows on success, but
+// abandoned flows (the user never completes the callback) are only cleaned up
+// here, so a background loop should call this periodically.
+func (db *DB) PurgeExpiredOIDCFlows(ctx context.Context) (int64, error) {
+	res, err := db.ExecContext(ctx, "DELETE FROM oidc_flows WHERE expires_at < ?", fmtTS(time.Now()))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// PurgeExpired runs every storage reaper and returns the total number of rows
+// removed. A serve loop can call this on a timer as a single entry point.
+func (db *DB) PurgeExpired(ctx context.Context) (int64, error) {
+	sessions, err := db.PurgeExpiredSessions(ctx)
+	if err != nil {
+		return sessions, err
+	}
+	flows, err := db.PurgeExpiredOIDCFlows(ctx)
+	if err != nil {
+		return sessions + flows, err
+	}
+	return sessions + flows, nil
 }
 
 // OIDCFlow is short-lived state for an in-progress login.
@@ -112,7 +145,7 @@ func (db *DB) CreateOIDCFlow(ctx context.Context, f OIDCFlow, ttl time.Duration)
 		INSERT INTO oidc_flows (state, code_verifier, nonce, redirect_to, created_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		f.State, f.CodeVerifier, f.Nonce, nullString(f.RedirectTo),
-		now.Format(time.RFC3339Nano), now.Add(ttl).Format(time.RFC3339Nano))
+		fmtTS(now), fmtTS(now.Add(ttl)))
 	return err
 }
 
