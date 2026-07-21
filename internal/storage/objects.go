@@ -229,6 +229,20 @@ func (db *DB) ObjectByUIDAny(ctx context.Context, uid string) (*Object, error) {
 	return scanObject(db.QueryRowContext(ctx, "SELECT "+objCols+" FROM objects WHERE uid = ? ORDER BY id LIMIT 1", uid))
 }
 
+// ObjectByUIDForOrganizer returns the object with the given UID that lives in a
+// calendar owned by the user whose email is organizerEmail. It disambiguates an
+// inbound iMIP REPLY when the same UID exists in more than one calendar (for
+// example a local attendee also stores their own copy of the event): the reply
+// must update the organizer's copy, not an arbitrary lowest-id one. Returns
+// ErrNotFound when no such object exists.
+func (db *DB) ObjectByUIDForOrganizer(ctx context.Context, uid, organizerEmail string) (*Object, error) {
+	return scanObject(db.QueryRowContext(ctx, "SELECT "+objCols+` FROM objects
+		WHERE uid = ? AND calendar_id IN (
+			SELECT c.id FROM calendars c JOIN users u ON u.id = c.user_id
+			WHERE lower(u.email) = lower(?)
+		) ORDER BY id LIMIT 1`, uid, organizerEmail))
+}
+
 // CalendarOwner returns the user id that owns a calendar.
 func (db *DB) CalendarOwner(ctx context.Context, calendarID int64) (int64, error) {
 	var uid int64

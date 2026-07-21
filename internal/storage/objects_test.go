@@ -7,6 +7,43 @@ import (
 	"testing"
 )
 
+func TestObjectByUIDForOrganizer(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	// Two users each store a copy of the same UID; the organizer is "org".
+	org, _ := db.UpsertUserOnLogin(ctx, "org", "org@example.com", "Org")
+	att, _ := db.UpsertUserOnLogin(ctx, "att", "att@example.com", "Att")
+	attCal, _ := db.CreateCalendar(ctx, &Calendar{UserID: att.ID, DisplayName: "Att"})
+	orgCal, _ := db.CreateCalendar(ctx, &Calendar{UserID: org.ID, DisplayName: "Org"})
+
+	blob := []byte(fmt.Sprintf(ev, "shared-uid"))
+	// Attendee's copy is stored first, so it has the lower id.
+	if _, err := db.PutObject(ctx, attCal.ID, "a.ics", blob); err != nil {
+		t.Fatal(err)
+	}
+	orgObj, err := db.PutObject(ctx, orgCal.ID, "o.ics", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ObjectByUIDAny returns the lowest id (the attendee's copy) — the bug.
+	if any, _ := db.ObjectByUIDAny(ctx, "shared-uid"); any.ID == orgObj.ID {
+		t.Fatal("test precondition: expected the attendee copy to have the lower id")
+	}
+	// The organizer-scoped lookup returns the organizer's copy.
+	got, err := db.ObjectByUIDForOrganizer(ctx, "shared-uid", "ORG@example.com")
+	if err != nil {
+		t.Fatalf("ObjectByUIDForOrganizer: %v", err)
+	}
+	if got.ID != orgObj.ID {
+		t.Errorf("matched object id %d, want organizer's copy %d", got.ID, orgObj.ID)
+	}
+	// A non-local organizer yields no match.
+	if _, err := db.ObjectByUIDForOrganizer(ctx, "shared-uid", "stranger@elsewhere.test"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound for a non-local organizer", err)
+	}
+}
+
 func TestPutObjectInsertAndDenormalize(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()

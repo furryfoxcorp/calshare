@@ -136,3 +136,62 @@ func TestDueIMIPSubSecondOrdering(t *testing.T) {
 		t.Fatalf("DueIMIP returned id %d, want the past-due id %d", got[0].ID, dueID)
 	}
 }
+
+// TestClaimDueIMIPLease proves a claimed message is reserved (not re-returned)
+// until its lease expires, so a crash or a second drain cannot double-send it.
+func TestClaimDueIMIPLease(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	u, _ := db.UpsertUserOnLogin(ctx, "sub-claim", "claim@example.com", "Claim")
+
+	if _, err := db.EnqueueIMIP(ctx, &IMIPMessage{
+		FromUserID: u.ID, ToAddress: "to@example.com", Method: "REQUEST",
+		MessageID: "m1", UID: "uid-m1", Body: []byte("body"),
+	}); err != nil {
+		t.Fatalf("EnqueueIMIP: %v", err)
+	}
+
+	// EnqueueIMIP stamps next_attempt_at with the wall clock, so drain from a
+	// point just after enqueue.
+	now := time.Now().UTC().Add(time.Minute)
+
+	// First claim reserves the message.
+	first, err := db.ClaimDueIMIP(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("ClaimDueIMIP: %v", err)
+	}
+	if len(first) != 1 {
+		t.Fatalf("first claim returned %d, want 1", len(first))
+	}
+
+	// A second drain a moment later must NOT get it again (lease still held) —
+	// this is what prevents the double-send DueIMIP allowed.
+	again, err := db.ClaimDueIMIP(ctx, now.Add(30*time.Second), 10)
+	if err != nil {
+		t.Fatalf("ClaimDueIMIP (again): %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("second claim returned %d, want 0 (lease held)", len(again))
+	}
+
+	// After the lease expires, a crashed send is reclaimed for retry.
+	reclaimed, err := db.ClaimDueIMIP(ctx, now.Add(imipLease+time.Second), 10)
+	if err != nil {
+		t.Fatalf("ClaimDueIMIP (reclaim): %v", err)
+	}
+	if len(reclaimed) != 1 {
+		t.Fatalf("post-lease claim returned %d, want 1 (reclaimed)", len(reclaimed))
+	}
+
+	// Once marked sent, it is never claimed again.
+	if err := db.MarkIMIPSent(ctx, reclaimed[0].ID); err != nil {
+		t.Fatalf("MarkIMIPSent: %v", err)
+	}
+	done, err := db.ClaimDueIMIP(ctx, now.Add(2*imipLease), 10)
+	if err != nil {
+		t.Fatalf("ClaimDueIMIP (after sent): %v", err)
+	}
+	if len(done) != 0 {
+		t.Fatalf("claim after sent returned %d, want 0", len(done))
+	}
+}

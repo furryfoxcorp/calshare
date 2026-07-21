@@ -275,6 +275,56 @@ func (db *DB) DueIMIP(ctx context.Context, now time.Time, limit int) ([]IMIPMess
 	return out, rows.Err()
 }
 
+// imipLease is how long a claimed message stays reserved before another drain
+// may reclaim it. It must exceed the worst-case SMTP send time so a slow send
+// is not double-delivered, while being short enough that a crashed send is
+// retried promptly.
+const imipLease = 5 * time.Minute
+
+// ClaimDueIMIP atomically reserves up to limit due messages for sending and
+// returns them. A claimed row is moved to status 'sending' with next_attempt_at
+// set to a lease deadline (now+imipLease); a concurrent drain, a second server
+// instance, or the same process after a crash will not resend it until the
+// lease expires. Messages whose lease has expired (a send that crashed before
+// recording its outcome) are reclaimed here, giving at-least-once delivery
+// without the unclaimed double-send window DueIMIP had.
+func (db *DB) ClaimDueIMIP(ctx context.Context, now time.Time, limit int) ([]IMIPMessage, error) {
+	nowTS := fmtTS(now)
+	leaseTS := fmtTS(now.Add(imipLease))
+	rows, err := db.QueryContext(ctx, `
+		UPDATE imip_outbound_queue
+		SET status = 'sending', next_attempt_at = ?
+		WHERE id IN (
+			SELECT id FROM imip_outbound_queue
+			WHERE (status IN ('pending','failed_retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+			   OR (status = 'sending' AND next_attempt_at <= ?)
+			ORDER BY id LIMIT ?
+		)
+		RETURNING id, object_id, from_user_id, to_address, itip_method, message_id,
+			in_reply_to, uid, body_blob, status, attempt_count`,
+		leaseTS, nowTS, nowTS, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []IMIPMessage
+	for rows.Next() {
+		var m IMIPMessage
+		var objID sql.NullInt64
+		var inReply sql.NullString
+		if err := rows.Scan(&m.ID, &objID, &m.FromUserID, &m.ToAddress, &m.Method,
+			&m.MessageID, &inReply, &m.UID, &m.Body, &m.Status, &m.AttemptCount); err != nil {
+			return nil, err
+		}
+		if objID.Valid {
+			m.ObjectID = &objID.Int64
+		}
+		m.InReplyTo = inReply.String
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // MarkIMIPSent flags a message sent.
 func (db *DB) MarkIMIPSent(ctx context.Context, id int64) error {
 	_, err := db.ExecContext(ctx,

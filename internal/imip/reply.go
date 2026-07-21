@@ -111,8 +111,23 @@ func ApplyReply(ctx context.Context, db *storage.DB, raw []byte) (outcome, uid s
 		dtstamp = strings.TrimSpace(p.Value)
 	}
 
-	obj, err := db.ObjectByUIDAny(ctx, uid)
-	if err != nil {
+	// Match the reply to the organizer's own copy of the event. The same UID may
+	// exist in several calendars (e.g. a local attendee also stores a copy);
+	// binding by the body's ORGANIZER ensures we update the organizer's object,
+	// not an arbitrary lowest-id one. Fall back to a UID-only match when the
+	// ORGANIZER is absent or not a local user.
+	organizer := ""
+	if p := event.Props.Get("ORGANIZER"); p != nil {
+		organizer = mailtoAddr(p.Value)
+	}
+	var obj *storage.Object
+	if organizer != "" {
+		obj, err = db.ObjectByUIDForOrganizer(ctx, uid, organizer)
+	}
+	if obj == nil {
+		obj, err = db.ObjectByUIDAny(ctx, uid)
+	}
+	if err != nil || obj == nil {
 		return OutcomeNoMatch, uid, nil
 	}
 	applied, err := db.UpdateAttendeePartstatFromReply(ctx, obj.ID, email, partstat, "2.0", seq, dtstamp)

@@ -68,9 +68,11 @@ func (s *Sender) Run(ctx context.Context) {
 	}
 }
 
-// Drain sends every due queued message and returns how many were sent.
+// Drain sends every due queued message and returns how many were sent. Each
+// message is claimed (reserved with a lease) before sending so a crash or a
+// second instance cannot resend it within the lease window.
 func (s *Sender) Drain(ctx context.Context) (int, error) {
-	due, err := s.db.DueIMIP(ctx, s.now(), 20)
+	due, err := s.db.ClaimDueIMIP(ctx, s.now(), 20)
 	if err != nil {
 		return 0, err
 	}
