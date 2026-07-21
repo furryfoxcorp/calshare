@@ -228,6 +228,67 @@ func TestBoundedSeriesOver100Years(t *testing.T) {
 	}
 }
 
+// Regression: a bounded but pathologically high-frequency series must not
+// enumerate to exhaustion when computing Last. Before the cap, a bounded
+// FREQ=MINUTELY/SECONDLY (or DAILY;UNTIL=9999) rule walked millions of instants
+// on every Parse. With the cap it returns promptly and still yields a Last.
+func TestBoundedHighFrequencySeriesDoesNotHang(t *testing.T) {
+	// FREQ=SECONDLY;COUNT=50000000 terminates on its own but is enormous; the
+	// iterator cap must bound the work. Parse must finish quickly.
+	body := "BEGIN:VEVENT\r\nUID:huge\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T090100Z\r\nRRULE:FREQ=SECONDLY;COUNT=50000000\r\nSUMMARY:Flood\r\nEND:VEVENT\r\n"
+	done := make(chan struct{})
+	var obj *Object
+	var err error
+	go func() {
+		obj, err = Parse(wrap(body))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Parse did not complete within 10s; series enumeration is unbounded")
+	}
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if obj.Last == nil {
+		t.Fatal("bounded series must have a Last")
+	}
+}
+
+// Regression: an override that moves an instance onto another instance's slot
+// must not double-count that instant in Occurrences.
+func TestOccurrencesNoDoubleCountOnMovedOverride(t *testing.T) {
+	// Weekly Mon 09:00 for 3 weeks (Jan 5, 12, 19). An override for the Jan 5
+	// instance moves it to Jan 12 09:00 — the same slot as the natural Jan 12
+	// occurrence. Jan 12 must appear once, not twice.
+	body := "BEGIN:VEVENT\r\nUID:dc\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:Weekly\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nUID:dc\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260105T090000Z\r\nDTSTART:20260112T090000Z\r\nDTEND:20260112T100000Z\r\nSUMMARY:Moved\r\nEND:VEVENT\r\n"
+	obj, err := Parse(wrap(body))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	w := Range{Start: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}
+	occ, err := obj.Occurrences(w)
+	if err != nil {
+		t.Fatalf("Occurrences: %v", err)
+	}
+	jan12 := time.Date(2026, 1, 12, 9, 0, 0, 0, time.UTC)
+	count := 0
+	for _, o := range occ {
+		if o.UTC().Equal(jan12) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("Jan 12 appears %d times, want 1 (occurrences: %v)", count, occ)
+	}
+	// Series is Jan 12 (moved), Jan 12 (natural, deduped), Jan 19 → 2 distinct.
+	if len(occ) != 2 {
+		t.Errorf("got %d occurrences, want 2 distinct instants: %v", len(occ), occ)
+	}
+}
+
 // Guard against accidental doc-comment regressions for item 12.
 func TestCanonicalizeDocDoesNotClaimFolding(t *testing.T) {
 	// This is a behavioral sanity check: Canonicalize must not fold, so a long

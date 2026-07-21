@@ -87,6 +87,39 @@ func ExpandSeries(dtstart time.Time, rruleProp string, exdates, rdates []time.Ti
 	return out, nil
 }
 
+// maxSeriesInstances caps how many occurrences are walked when locating the
+// last instant of a bounded series. It bounds CPU and memory for pathological
+// high-frequency rules (e.g. FREQ=SECONDLY;COUNT=50000000 or
+// FREQ=HOURLY;UNTIL=99991231T000000Z), which would otherwise enumerate millions
+// of instants on every Parse. A realistic bounded series is far smaller; one
+// larger than the cap has its computed Last clipped to the cap'th instance,
+// which is acceptable for such abusive input.
+const maxSeriesInstances = 100000
+
+// lastOccurrence returns the final instant of a series, honoring RRULE, RDATE,
+// and EXDATE, by walking the recurrence iterator (ascending) up to
+// maxSeriesInstances steps. It is intended for bounded series (COUNT/UNTIL);
+// the cap guarantees termination and bounds work even for a bounded-but-huge
+// rule. The bool is false when the series yields no occurrence.
+func lastOccurrence(dtstart time.Time, rruleProp string, exdates, rdates []time.Time) (time.Time, bool, error) {
+	set, err := buildSet(dtstart, rruleProp, exdates, rdates)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	next := set.Iterator()
+	var last time.Time
+	found := false
+	for i := 0; i < maxSeriesInstances; i++ {
+		t, ok := next()
+		if !ok {
+			break
+		}
+		last = t
+		found = true
+	}
+	return last, found, nil
+}
+
 // firstOccurrence returns the earliest occurrence of the series at or after
 // dtstart, honoring EXDATE exclusions and RDATE additions. The bool is false
 // when the series has no resolvable occurrence.

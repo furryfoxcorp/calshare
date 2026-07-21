@@ -18,15 +18,6 @@ var (
 	ErrMultipleUIDs = errors.New("ical: multiple UIDs in one resource")
 )
 
-// wideWindow bounds the search for the last occurrence of a bounded series.
-// The upper bound is deliberately far in the future (year 9999) so a bounded
-// series (COUNT/UNTIL) that runs for more than a century still computes its
-// true last occurrence rather than being silently clipped. It is only ever
-// used for series that terminate, so expansion remains finite.
-func wideWindow(from time.Time) Range {
-	return Range{Start: from.Add(-time.Hour), End: time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)}
-}
-
 // decodeCalendar decodes an iCalendar blob, converting any panic raised inside
 // go-ical's decoder (some malformed content lines, e.g. a property with
 // parameters but no colon, panic rather than error) into a returned error so a
@@ -294,11 +285,11 @@ func computeBounds(cal *goical.Calendar, comps []*goical.Component, master *goic
 
 	var lastUTC time.Time
 	if rrule != "" {
-		occ, err := ExpandSeries(masterStart, rrule, ex, rd, wideWindow(masterStart))
-		if err != nil || len(occ) == 0 {
+		lo, ok, err := lastOccurrence(masterStart, rrule, ex, rd)
+		if err != nil || !ok {
 			lastUTC = masterStart.Add(dur).UTC()
 		} else {
-			lastUTC = occ[len(occ)-1].Add(dur).UTC()
+			lastUTC = lo.Add(dur).UTC()
 		}
 	} else {
 		// Non-recurring: the master instance, extended by any RDATE instant.
@@ -431,7 +422,10 @@ func (o *Object) Occurrences(window Range) ([]time.Time, error) {
 		}
 	}
 	sortTimes(out)
-	return out, nil
+	// A moved override can land on an instant that also survives as a natural
+	// occurrence (or two overrides can move onto the same slot); dedupe so an
+	// instant is reported once.
+	return dedupeTimes(out), nil
 }
 
 // OccurrencesOverlapping returns the start instants of every occurrence whose
@@ -473,4 +467,18 @@ func sortTimes(ts []time.Time) {
 			ts[j], ts[j-1] = ts[j-1], ts[j]
 		}
 	}
+}
+
+// dedupeTimes removes consecutive equal instants from an already-sorted slice.
+func dedupeTimes(sorted []time.Time) []time.Time {
+	if len(sorted) < 2 {
+		return sorted
+	}
+	out := sorted[:1]
+	for _, t := range sorted[1:] {
+		if !t.Equal(out[len(out)-1]) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
