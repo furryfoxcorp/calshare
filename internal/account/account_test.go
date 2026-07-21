@@ -85,6 +85,69 @@ func TestGuardrails(t *testing.T) {
 	}
 }
 
+// recordingDrainer is a fake Drainer that records whether it was called and,
+// at the moment it runs, whether the purge target still exists in the
+// database. This proves Purge drains the outbound queue before deleting the
+// user row, not after (the row's absence would mean the queue rows already
+// cascade-deleted, so any CANCELs still queued would be lost).
+type recordingDrainer struct {
+	db                    *storage.DB
+	targetID              int64
+	called                bool
+	targetGoneAtDrainTime bool
+}
+
+func (d *recordingDrainer) Drain(ctx context.Context) (int, error) {
+	d.called = true
+	if _, err := d.db.UserByID(ctx, d.targetID); errors.Is(err, storage.ErrNotFound) {
+		d.targetGoneAtDrainTime = true
+	}
+	return 0, nil
+}
+
+func TestPurgeDrainsBeforeDeletingUser(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, nil)
+	admin, _ := db.UpsertUserOnLogin(ctx, "admin", "admin@example.com", "Admin")
+	db.SetAdmin(ctx, "admin@example.com", true)
+	admin, _ = db.UserByID(ctx, admin.ID)
+	target, _ := db.UpsertUserOnLogin(ctx, "t", "target@example.com", "Target")
+
+	drainer := &recordingDrainer{db: db, targetID: target.ID}
+	svc.SetDrainer(drainer)
+
+	if err := svc.Purge(ctx, target, admin); err != nil {
+		t.Fatal(err)
+	}
+	if !drainer.called {
+		t.Fatal("Purge did not call the drainer")
+	}
+	if drainer.targetGoneAtDrainTime {
+		t.Fatal("Purge deleted the user before draining the outbound queue")
+	}
+	if _, err := db.UserByID(ctx, target.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("target should be purged after drain, got %v", err)
+	}
+}
+
+func TestPurgeSafeWithNilDrainer(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, nil)
+	admin, _ := db.UpsertUserOnLogin(ctx, "admin", "admin@example.com", "Admin")
+	db.SetAdmin(ctx, "admin@example.com", true)
+	admin, _ = db.UserByID(ctx, admin.ID)
+	target, _ := db.UpsertUserOnLogin(ctx, "t", "target@example.com", "Target")
+
+	if err := svc.Purge(ctx, target, admin); err != nil {
+		t.Fatalf("purge with nil drainer should still succeed: %v", err)
+	}
+	if _, err := db.UserByID(ctx, target.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("target should be purged, got %v", err)
+	}
+}
+
 func TestSweepPurgesOnlyDueUsers(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()

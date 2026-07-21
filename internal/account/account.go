@@ -25,16 +25,30 @@ var (
 	ErrSelfPurge = errors.New("account: an admin cannot purge their own account")
 )
 
+// Drainer sends queued outbound iMIP messages. *imip.Sender satisfies this;
+// the interface lives here so this package does not need to import imip.
+type Drainer interface {
+	Drain(ctx context.Context) (int, error)
+}
+
 // Service performs account lifecycle operations.
 type Service struct {
-	db    *storage.DB
-	sched *scheduling.Scheduler // may be nil when scheduling is disabled
-	log   *slog.Logger          // may be nil
+	db      *storage.DB
+	sched   *scheduling.Scheduler // may be nil when scheduling is disabled
+	log     *slog.Logger          // may be nil
+	drainer Drainer               // may be nil
 }
 
 // New builds a Service. sched and log may be nil.
 func New(db *storage.DB, sched *scheduling.Scheduler, log *slog.Logger) *Service {
 	return &Service{db: db, sched: sched, log: log}
+}
+
+// SetDrainer wires in the outbound iMIP sender so Purge can synchronously
+// drain queued CANCELs before the target row (and its queue rows) are
+// deleted. Leaving it unset is safe: Purge simply skips the drain step.
+func (s *Service) SetDrainer(d Drainer) {
+	s.drainer = d
 }
 
 // Deactivate blocks a user's access reversibly. selfService arms the auto-purge
@@ -61,7 +75,8 @@ func (s *Service) Restore(ctx context.Context, target *storage.User) error {
 // Purge irreversibly deletes a user. actor is the user performing the purge (nil
 // for the system sweep). It refuses to remove the last admin or to let an admin
 // purge themselves, sends best-effort CANCELs for the target's organized events,
-// then deletes the row.
+// drains them out synchronously so they leave before the queue rows are
+// cascade-deleted, then deletes the row.
 func (s *Service) Purge(ctx context.Context, target, actor *storage.User) error {
 	if last, err := s.db.IsLastAdmin(ctx, target.ID); err != nil {
 		return err
@@ -72,6 +87,11 @@ func (s *Service) Purge(ctx context.Context, target, actor *storage.User) error 
 		return ErrSelfPurge
 	}
 	s.cancelOrganizedEvents(ctx, target)
+	if s.drainer != nil {
+		if _, err := s.drainer.Drain(ctx); err != nil {
+			s.warn("drain cancels before purge", err)
+		}
+	}
 	return s.db.PurgeUser(ctx, target.ID)
 }
 

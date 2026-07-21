@@ -237,14 +237,36 @@ func TestUsersDueForPurgeAndAdminGuards(t *testing.T) {
 		t.Fatalf("only the past-timer user is due, got %+v", due)
 	}
 
-	db.SetAdmin(ctx, "a@example.com", true)
-	if n, _ := db.AdminCount(ctx); n != 1 {
-		t.Fatalf("admin count = %d, want 1", n)
+	// a is deactivated; making a an admin must not count toward AdminCount,
+	// since a deactivated admin cannot actually administer anything.
+	if err := db.SetAdmin(ctx, "a@example.com", true); err != nil {
+		t.Fatal(err)
 	}
-	if last, _ := db.IsLastAdmin(ctx, a.ID); !last {
-		t.Fatal("a should be the last admin")
+	if n, err := db.AdminCount(ctx); err != nil || n != 0 {
+		t.Fatalf("admin count with only a deactivated admin = %d, err %v, want 0", n, err)
 	}
-	if last, _ := db.IsLastAdmin(ctx, b.ID); last {
-		t.Fatal("non-admin b is not the last admin")
+
+	// c is an active admin. AdminCount must count c but not the deactivated
+	// admin a, and IsLastAdmin(c) must be true even though a is also flagged
+	// admin, because a is deactivated and does not count.
+	c, _ := db.UpsertUserOnLogin(ctx, "c", "c@example.com", "C")
+	if err := db.SetAdmin(ctx, "c@example.com", true); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.AdminCount(ctx); err != nil || n != 1 {
+		t.Fatalf("admin count = %d, err %v, want 1 (only the active admin)", n, err)
+	}
+	if last, err := db.IsLastAdmin(ctx, c.ID); err != nil || !last {
+		t.Fatalf("IsLastAdmin(active admin) = %v, err %v, want true", last, err)
+	}
+	if last, err := db.IsLastAdmin(ctx, a.ID); err != nil || last {
+		t.Fatalf("IsLastAdmin(deactivated admin) = %v, err %v, want false", last, err)
+	}
+	if last, err := db.IsLastAdmin(ctx, b.ID); err != nil || last {
+		t.Fatalf("IsLastAdmin(non-admin) = %v, err %v, want false", last, err)
+	}
+
+	if _, err := db.IsLastAdmin(ctx, 99999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("IsLastAdmin on a nonexistent user should surface ErrNotFound, got %v", err)
 	}
 }

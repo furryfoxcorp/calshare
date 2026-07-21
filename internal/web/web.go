@@ -92,8 +92,15 @@ func NewServer(db *storage.DB, sessions *oidc.Manager, auth *oidc.Authenticator,
 
 // accounts returns the account service used by the admin lifecycle handlers.
 // It is built with the real scheduler (unlike the CLI, which passes nil) so a
-// web purge sends CANCELs for the target's organized events.
+// web purge enqueues CANCELs for the target's organized events; whether they
+// actually go out synchronously depends on SetPurgeDrainer having been called
+// with a live sender (best effort, requires SMTP to be configured).
 func (s *Server) accounts() *account.Service { return s.acct }
+
+// SetPurgeDrainer wires the outbound iMIP sender into the account service so
+// a purge drains queued CANCELs synchronously before the target row (and its
+// queue rows) are deleted. Safe to leave unset.
+func (s *Server) SetPurgeDrainer(d account.Drainer) { s.acct.SetDrainer(d) }
 
 // SetTrustProxy controls whether X-Forwarded-For is honored when recording the
 // client IP for audit events. Enable it only when the server sits behind a

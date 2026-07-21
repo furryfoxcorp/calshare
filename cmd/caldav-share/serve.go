@@ -100,6 +100,16 @@ func runServe(cmd *cobra.Command) error {
 		sched = scheduling.New(db)
 	}
 
+	// Built once, used both as the background sender goroutine (only started
+	// when SMTP is configured, below) and as the synchronous drainer that a
+	// purge uses to flush CANCELs before the target's queue rows are
+	// cascade-deleted.
+	smtpCfg := imip.SMTPConfig{
+		Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Pass: cfg.SMTPPass,
+		TLS: cfg.SMTPTLS, FromOverride: cfg.IMIPFromOverride, ReplyAddress: cfg.IMIPReplyAddress,
+	}
+	sender := imip.NewSender(db, smtpCfg, logger)
+
 	mux := http.NewServeMux()
 	caldav.NewServer(db, "/dav", cfg.TrustProxyHeaders, sched).Register(mux)
 	shareSrv := share.NewServer(db)
@@ -107,6 +117,7 @@ func runServe(cmd *cobra.Command) error {
 	shareSrv.Register(mux)
 	webSrv := web.NewServer(db, sessions, auth, audit.New(db, logger), sched, dataKey, cfg.ExternalURL)
 	webSrv.SetTrustProxy(cfg.TrustProxyHeaders)
+	webSrv.SetPurgeDrainer(sender)
 	if pw := os.Getenv("CALDAV_DEV_LOGIN_PASSWORD"); pw != "" {
 		webSrv.EnableDevLogin(os.Getenv("CALDAV_DEV_LOGIN_EMAIL"), pw)
 		logger.Warn("development login is ENABLED; never use this in production")
@@ -128,18 +139,15 @@ func runServe(cmd *cobra.Command) error {
 
 	// Hard-purge accounts past their self-service deactivation grace period.
 	acct := account.New(db, sched, logger)
+	acct.SetDrainer(sender)
 	go sweepPurges(ctx, acct, logger)
 
 	// Poll external ICS feeds in the background.
 	go sources.New(db, cfg.ICSDefaultPollInterval, dataKey, logger).Run(ctx)
 
 	// Send queued external invitations over SMTP, and poll for replies.
-	smtpCfg := imip.SMTPConfig{
-		Host: cfg.SMTPHost, Port: cfg.SMTPPort, User: cfg.SMTPUser, Pass: cfg.SMTPPass,
-		TLS: cfg.SMTPTLS, FromOverride: cfg.IMIPFromOverride, ReplyAddress: cfg.IMIPReplyAddress,
-	}
 	if smtpCfg.Configured() {
-		go imip.NewSender(db, smtpCfg, logger).Run(ctx)
+		go sender.Run(ctx)
 	} else {
 		logger.Info("SMTP not configured; external invitations will be queued but not sent")
 	}

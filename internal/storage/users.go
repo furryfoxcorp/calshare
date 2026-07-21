@@ -232,20 +232,24 @@ func (db *DB) UsersDueForPurge(ctx context.Context, now time.Time) ([]User, erro
 	return out, rows.Err()
 }
 
-// AdminCount returns how many admin accounts exist.
+// AdminCount returns how many active (non-deactivated) admin accounts exist.
+// A deactivated admin does not count: they cannot use the account, so they do
+// not satisfy the last-admin guardrail.
 func (db *DB) AdminCount(ctx context.Context) (int, error) {
 	var n int
-	err := db.QueryRowContext(ctx, "SELECT count(*) FROM users WHERE is_admin = 1").Scan(&n)
+	err := db.QueryRowContext(ctx, "SELECT count(*) FROM users WHERE is_admin = 1 AND deactivated_at IS NULL").Scan(&n)
 	return n, err
 }
 
-// IsLastAdmin reports whether userID is an admin and the only one.
+// IsLastAdmin reports whether userID is an admin and the only ACTIVE one. A
+// deactivated admin is never "the last admin" for this check: they are not
+// counted in AdminCount, so they cannot be the one active admin it refers to.
 func (db *DB) IsLastAdmin(ctx context.Context, userID int64) (bool, error) {
 	u, err := db.UserByID(ctx, userID)
 	if err != nil {
 		return false, err
 	}
-	if !u.IsAdmin {
+	if !u.IsAdmin || u.DeactivatedAt != nil {
 		return false, nil
 	}
 	n, err := db.AdminCount(ctx)
