@@ -139,6 +139,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	app.HandleFunc("POST /events/{id}/resend", s.handleResendInvite)
 	app.HandleFunc("GET /profile", s.handleProfile)
 	app.HandleFunc("POST /profile", s.handleUpdateProfile)
+	app.HandleFunc("POST /account/delete", s.handleDeleteAccount)
 	app.HandleFunc("GET /devices", s.handleDevices)
 	app.HandleFunc("POST /devices", s.handleCreateDevice)
 	app.HandleFunc("POST /devices/{id}/revoke", s.handleRevokeDevice)

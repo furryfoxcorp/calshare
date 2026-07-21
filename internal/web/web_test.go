@@ -400,6 +400,42 @@ func TestProfileUpdate(t *testing.T) {
 	}
 }
 
+func TestSelfServiceDeleteDeactivatesAndArmsTimer(t *testing.T) {
+	h := setup(t) // h.user is a normal, non-admin logged-in user
+	rec := h.req(t, "POST", "/account/delete", "")
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/login" {
+		t.Errorf("redirect = %q, want /login", loc)
+	}
+	u, err := h.db.UserByID(context.Background(), h.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.DeactivatedAt == nil || u.PurgeAfter == nil {
+		t.Fatal("self delete should deactivate and arm the purge timer")
+	}
+}
+
+func TestSelfServiceDeleteLastAdminRejected(t *testing.T) {
+	h := setup(t)
+	if err := h.db.SetAdmin(context.Background(), h.user.Email, true); err != nil {
+		t.Fatal(err)
+	}
+	rec := h.req(t, "POST", "/account/delete", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+	u, err := h.db.UserByID(context.Background(), h.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.DeactivatedAt != nil {
+		t.Error("last admin should not be deactivated")
+	}
+}
+
 func TestInboxRenders(t *testing.T) {
 	h := setup(t)
 	if rec := h.req(t, "GET", "/inbox", ""); rec.Code != http.StatusOK {

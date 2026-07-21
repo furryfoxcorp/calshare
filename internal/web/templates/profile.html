@@ -23,4 +23,16 @@
     <div class="actions"><button class="btn btn-secondary" type="submit">Sign out</button></div>
   </form>
 </section>
+
+<section>
+  <p class="group-label">Delete account</p>
+  <p class="hint">
+    Deleting your account signs you out and deactivates it right away. An admin can
+    recover it within 30 days; after that it is purged for good and cannot be
+    recovered.
+  </p>
+  <form method="post" action="/account/delete" onsubmit="return confirm('Delete your account? An admin can recover it within 30 days.');">
+    <div class="actions"><button class="btn btn-danger" type="submit">Delete my account</button></div>
+  </form>
+</section>
 {{end}}
