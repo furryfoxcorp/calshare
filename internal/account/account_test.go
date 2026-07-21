@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/furryfoxcorp/calshare/internal/storage"
 )
@@ -81,5 +82,29 @@ func TestGuardrails(t *testing.T) {
 	}
 	if _, err := db.UserByID(ctx, other.ID); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("purged user should be gone, got %v", err)
+	}
+}
+
+func TestSweepPurgesOnlyDueUsers(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, nil)
+	past := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	due, _ := db.UpsertUserOnLogin(ctx, "d", "due@example.com", "Due")
+	db.DeactivateUser(ctx, due.ID, &past)
+	keep, _ := db.UpsertUserOnLogin(ctx, "k", "keep@example.com", "Keep")
+
+	n, err := svc.SweepDuePurges(ctx, time.Date(2026, 7, 21, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("swept %d, want 1", n)
+	}
+	if _, err := db.UserByID(ctx, due.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatal("due user should be purged")
+	}
+	if _, err := db.UserByID(ctx, keep.ID); err != nil {
+		t.Fatal("non-due user should remain")
 	}
 }

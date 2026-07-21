@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/furryfoxcorp/calshare/internal/account"
 	"github.com/furryfoxcorp/calshare/internal/audit"
 	"github.com/furryfoxcorp/calshare/internal/caldav"
 	"github.com/furryfoxcorp/calshare/internal/imip"
@@ -125,6 +126,10 @@ func runServe(cmd *cobra.Command) error {
 	// those tables (and the PKCE verifiers/nonces they hold) don't grow forever.
 	go reapExpired(ctx, db, logger)
 
+	// Hard-purge accounts past their self-service deactivation grace period.
+	acct := account.New(db, sched, logger)
+	go sweepPurges(ctx, acct, logger)
+
 	// Poll external ICS feeds in the background.
 	go sources.New(db, cfg.ICSDefaultPollInterval, dataKey, logger).Run(ctx)
 
@@ -180,6 +185,28 @@ func reapExpired(ctx context.Context, db *storage.DB, logger *slog.Logger) {
 			logger.Warn("purge expired rows failed", "err", err)
 		} else if n > 0 {
 			logger.Debug("purged expired rows", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// sweepPurges hard-purges accounts past their self-service grace timer once an
+// hour until the context is cancelled.
+func sweepPurges(ctx context.Context, acct *account.Service, logger *slog.Logger) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		if n, err := acct.SweepDuePurges(ctx, time.Now().UTC()); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("purge sweep failed", "err", err)
+		} else if n > 0 {
+			logger.Info("purged accounts past grace period", "count", n)
 		}
 		select {
 		case <-ctx.Done():

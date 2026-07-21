@@ -104,6 +104,27 @@ func (s *Service) cancelOrganizedEvents(ctx context.Context, target *storage.Use
 	}
 }
 
+// SweepDuePurges hard-purges every account whose grace timer has elapsed. It is
+// the system actor, so the self-purge guard does not apply, but the last-admin
+// guard still does (a stuck last admin is logged and skipped). Returns the count
+// purged.
+func (s *Service) SweepDuePurges(ctx context.Context, now time.Time) (int, error) {
+	due, err := s.db.UsersDueForPurge(ctx, now)
+	if err != nil {
+		return 0, err
+	}
+	purged := 0
+	for i := range due {
+		u := due[i]
+		if err := s.Purge(ctx, &u, nil); err != nil {
+			s.warn("sweep purge", err)
+			continue
+		}
+		purged++
+	}
+	return purged, nil
+}
+
 func (s *Service) warn(msg string, err error) {
 	if s.log != nil {
 		s.log.Warn(msg, "err", err)
