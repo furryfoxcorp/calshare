@@ -8,6 +8,7 @@ package share
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -138,7 +139,6 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, secret string) {
 	}
 
 	etag := `"` + ical.ETag(body) + `"`
-	_ = s.db.TouchShareToken(r.Context(), token.ID, s.clientIP(r))
 
 	w.Header().Set("Content-Type", "text/calendar; charset=utf-8; component=vevent")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", safeFilename(view.Name)+".ics"))
@@ -146,11 +146,39 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, secret string) {
 	w.Header().Set("Cache-Control", "private, max-age=900")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 
-	if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+	if etagMatch(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	// Access accounting counts requests that actually served content, so a
+	// conditional 304 does not move last_accessed or bump access_count.
+	_ = s.db.TouchShareToken(r.Context(), token.ID, s.clientIP(r))
 	w.Write(body)
+}
+
+// etagMatch reports whether an If-None-Match header matches the server's ETag.
+// The header may be a comma-separated candidate list or "*"; RFC 9110 says
+// If-None-Match uses weak comparison, so a W/-prefixed candidate matches when
+// the opaque values are equal.
+func etagMatch(header, etag string) bool {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return false
+	}
+	if header == "*" {
+		return true
+	}
+	want := strings.TrimPrefix(etag, "W/")
+	for _, cand := range strings.Split(header, ",") {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
+		}
+		if strings.TrimPrefix(cand, "W/") == want {
+			return true
+		}
+	}
+	return false
 }
 
 // render resolves the view's calendars, applies the filter per calendar, and
@@ -162,7 +190,10 @@ func (s *Server) render(r *http.Request, view *storage.View) ([]byte, error) {
 	out := goical.NewCalendar()
 	out.Props.SetText("VERSION", "2.0")
 	out.Props.SetText("PRODID", "-//furryfoxcorp//calshare//EN")
-	out.Props.SetText("X-WR-CALNAME", view.Name)
+	// SetText escapes LF but not CR, and go-ical's encoder rejects any property
+	// value containing a raw CR or LF. Strip CR so a view name carrying one
+	// cannot fail Emit and turn every fetch of this share link into a 500.
+	out.Props.SetText("X-WR-CALNAME", strings.ReplaceAll(view.Name, "\r", ""))
 
 	vcs, err := s.db.ViewCalendars(ctx, view.ID)
 	if err != nil {
@@ -171,7 +202,13 @@ func (s *Server) render(r *http.Request, view *storage.View) ([]byte, error) {
 	for _, vc := range vcs {
 		cal, err := s.db.CalendarByID(ctx, vc.CalendarID)
 		if err != nil {
-			continue
+			// Only a genuinely missing calendar may be skipped. Any other
+			// failure must abort: silently dropping it would serve a valid
+			// 200 with a truncated calendar that subscribers cache.
+			if errors.Is(err, storage.ErrNotFound) {
+				continue
+			}
+			return nil, err
 		}
 		objs, err := s.db.ListObjects(ctx, cal.ID)
 		if err != nil {
@@ -182,7 +219,7 @@ func (s *Server) render(r *http.Request, view *storage.View) ([]byte, error) {
 			if !overlaps(&objs[i], window) {
 				continue
 			}
-			src, err := goical.NewDecoder(bytes.NewReader(objs[i].Blob)).Decode()
+			src, err := ical.Decode(objs[i].Blob)
 			if err != nil {
 				continue
 			}

@@ -37,7 +37,12 @@ func (s *Server) handleInboxRespond(w http.ResponseWriter, r *http.Request) {
 	case "accept", "decline", "tentative":
 		if s.sched != nil && uid != "" {
 			partstat := map[string]string{"accept": "ACCEPTED", "decline": "DECLINED", "tentative": "TENTATIVE"}[action]
-			_ = s.sched.RespondLocal(r.Context(), user, uid, partstat)
+			if err := s.sched.RespondLocal(r.Context(), user, uid, partstat); err != nil {
+				// The response was not recorded. Keep the inbox item so the
+				// user can retry instead of silently losing their answer.
+				http.Error(w, "could not record your response", http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 	_ = s.db.DeleteInboxObject(r.Context(), user.ID, href)

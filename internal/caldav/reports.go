@@ -29,6 +29,17 @@ func (s *Server) intercept(next http.Handler) http.Handler {
 			s.handlePrincipalPropfind(w, r)
 			return
 		}
+		if r.Method == "PUT" {
+			// maxResourceSize is advertised to clients; enforce it here so a PUT
+			// cannot exhaust server memory even when no reverse proxy fronts the
+			// deployment. The Content-Length check answers with a clean 413;
+			// MaxBytesReader bounds the read for chunked bodies.
+			if r.ContentLength > maxResourceSize {
+				http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxResourceSize)
+		}
 		if r.Method != "REPORT" {
 			next.ServeHTTP(w, r)
 			return
@@ -173,10 +184,12 @@ func (s *Server) handleFreeBusy(w http.ResponseWriter, r *http.Request, body []b
 		if obj.Transparent() || obj.Cancelled() {
 			continue
 		}
-		// A PRIVATE event is hidden from non-owners entirely; a CONFIDENTIAL
-		// event still contributes its busy time (only the details are private),
-		// which is exactly what a free/busy period conveys.
-		if obj.Class() == "PRIVATE" && level != storage.AccessOwner {
+		// A PRIVATE event is hidden from non-owners entirely, including when
+		// only a recurrence instance overrides the master to PRIVATE; a
+		// CONFIDENTIAL event still contributes its busy time (only the
+		// details are private), which is exactly what a free/busy period
+		// conveys.
+		if obj.PrivateAnywhere() && level != storage.AccessOwner {
 			continue
 		}
 		// Report every occurrence that OVERLAPS the window, not just those whose
@@ -255,7 +268,9 @@ func (s *Server) handlePrincipalSearch(w http.ResponseWriter, r *http.Request, b
 }
 
 // parseTimeRange extracts the start and end attributes of a <time-range>
-// element anywhere in the body.
+// element anywhere in the body. RFC 4791 §7.10.2 makes both attributes
+// OPTIONAL: a missing bound gets the server default window (from now, out one
+// year), while a present-but-malformed bound is an error.
 func parseTimeRange(body []byte) (time.Time, time.Time, bool) {
 	dec := xml.NewDecoder(bytes.NewReader(body))
 	for {
@@ -276,10 +291,21 @@ func parseTimeRange(body []byte) (time.Time, time.Time, bool) {
 				endStr = a.Value
 			}
 		}
-		start, e1 := time.ParseInLocation("20060102T150405Z", startStr, time.UTC)
-		end, e2 := time.ParseInLocation("20060102T150405Z", endStr, time.UTC)
-		if e1 != nil || e2 != nil {
-			return time.Time{}, time.Time{}, false
+		now := time.Now().UTC()
+		start, end := now, now.AddDate(1, 0, 0)
+		if startStr != "" {
+			t, err := time.ParseInLocation("20060102T150405Z", startStr, time.UTC)
+			if err != nil {
+				return time.Time{}, time.Time{}, false
+			}
+			start = t
+		}
+		if endStr != "" {
+			t, err := time.ParseInLocation("20060102T150405Z", endStr, time.UTC)
+			if err != nil {
+				return time.Time{}, time.Time{}, false
+			}
+			end = t
 		}
 		return start, end, true
 	}

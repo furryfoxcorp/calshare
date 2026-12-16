@@ -3,6 +3,7 @@ package scheduling
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -197,3 +198,151 @@ func contains(h, n string) bool {
 }
 
 func timeNow() time.Time { return time.Now().UTC() }
+
+func TestRespondLocalRejectsNonAttendee(t *testing.T) {
+	db := newDB(t)
+	ctx := context.Background()
+	owner, _ := db.UpsertUserOnLogin(ctx, "owner", "owner@example.com", "Owner")
+	mallory, _ := db.UpsertUserOnLogin(ctx, "m", "mallory@example.com", "Mallory")
+	cal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: owner.ID, DisplayName: "Home"})
+	obj, _ := db.PutObject(ctx, cal.ID, "meet.ics", []byte(inviteEvent))
+	New(db).OnPut(ctx, obj, owner)
+
+	// Mallory is not an attendee but knows the UID.
+	if err := New(db).RespondLocal(ctx, mallory, "meet-1", "ACCEPTED"); err == nil {
+		t.Fatal("RespondLocal by a non-attendee should fail")
+	}
+
+	inbox, _ := db.InboxForUser(ctx, owner.ID)
+	for _, o := range inbox {
+		if o.Method == "REPLY" {
+			t.Error("a non-attendee must not be able to inject a REPLY into the organizer's Inbox")
+		}
+	}
+}
+
+func TestRespondLocalUsesOrganizerCopy(t *testing.T) {
+	db := newDB(t)
+	ctx := context.Background()
+	owner, _ := db.UpsertUserOnLogin(ctx, "owner", "owner@example.com", "Owner")
+	zoe, _ := db.UpsertUserOnLogin(ctx, "zoe", "zoe@example.com", "Zoe")
+
+	// Zoe's own copy of the invitation lands FIRST, so it has the lower id —
+	// the one a naive UID-any lookup would return.
+	zoeCal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: zoe.ID, DisplayName: "Zoe"})
+	zoeObj, _ := db.PutObject(ctx, zoeCal.ID, "meet.ics", []byte(inviteEvent))
+	ownerCal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: owner.ID, DisplayName: "Home"})
+	ownerObj, _ := db.PutObject(ctx, ownerCal.ID, "meet.ics", []byte(inviteEvent))
+	New(db).OnPut(ctx, ownerObj, owner)
+
+	if zoeObj.ID >= ownerObj.ID {
+		t.Fatalf("setup: zoe copy id %d should be lower than owner copy id %d", zoeObj.ID, ownerObj.ID)
+	}
+
+	if err := New(db).RespondLocal(ctx, zoe, "meet-1", "ACCEPTED"); err != nil {
+		t.Fatalf("RespondLocal: %v", err)
+	}
+
+	// The partstat must be recorded on the ORGANIZER's object.
+	states, _ := db.AttendeesForObject(ctx, ownerObj.ID)
+	found := false
+	for _, st := range states {
+		if st.Email == "zoe@example.com" && st.Partstat == "ACCEPTED" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("zoe partstat not updated on organizer's copy: %+v", states)
+	}
+
+	// The REPLY must land in the organizer's Inbox, not the attendee's own copy.
+	ownerInbox, _ := db.InboxForUser(ctx, owner.ID)
+	hasReply := false
+	for _, o := range ownerInbox {
+		if o.Method == "REPLY" {
+			hasReply = true
+		}
+	}
+	if !hasReply {
+		t.Error("organizer should receive the REPLY")
+	}
+	zoeInbox, _ := db.InboxForUser(ctx, zoe.ID)
+	for _, o := range zoeInbox {
+		if o.Method == "REPLY" {
+			t.Error("REPLY must not be delivered to the owner of the attendee's own copy")
+		}
+	}
+}
+
+func TestOnPutCancelledEventSendsCancel(t *testing.T) {
+	db := newDB(t)
+	ctx := context.Background()
+	owner, _ := db.UpsertUserOnLogin(ctx, "owner", "owner@example.com", "Owner")
+	zoe, _ := db.UpsertUserOnLogin(ctx, "zoe", "zoe@example.com", "Zoe")
+	cal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: owner.ID, DisplayName: "Home"})
+
+	// A PUT carrying STATUS:CANCELLED is how a CalDAV client cancels an
+	// organized event; attendees must get a CANCEL, not a fresh invitation.
+	cancelled := strings.Replace(inviteEvent, "SUMMARY:Planning", "SUMMARY:Planning\r\nSTATUS:CANCELLED", 1)
+	obj, _ := db.PutObject(ctx, cal.ID, "meet.ics", []byte(cancelled))
+	res, err := New(db).OnPut(ctx, obj, owner)
+	if err != nil {
+		t.Fatalf("OnPut: %v", err)
+	}
+	if res.LocalDelivered != 0 || res.ExternalQueued != 0 {
+		t.Errorf("cancelled event should not deliver invitations: %+v", res)
+	}
+
+	inbox, _ := db.InboxForUser(ctx, zoe.ID)
+	hasCancel := false
+	for _, o := range inbox {
+		if o.Method == "CANCEL" {
+			hasCancel = true
+		}
+		if o.Method == "REQUEST" {
+			t.Error("a CANCELLED event must send a CANCEL, not a fresh REQUEST")
+		}
+	}
+	if !hasCancel {
+		t.Error("attendee should receive a CANCEL")
+	}
+	due, _ := db.DueIMIP(ctx, time.Now().UTC(), 10)
+	for _, m := range due {
+		if m.Method == "REQUEST" {
+			t.Error("a CANCELLED event must not queue a REQUEST")
+		}
+	}
+}
+
+func TestOnPutRSVPParam(t *testing.T) {
+	db := newDB(t)
+	ctx := context.Background()
+	owner, _ := db.UpsertUserOnLogin(ctx, "owner", "owner@example.com", "Owner")
+	cal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: owner.ID, DisplayName: "Home"})
+
+	ics := strings.Replace(inviteEvent,
+		"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:zoe@example.com",
+		"ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=FALSE:mailto:zoe@example.com", 1)
+	obj, _ := db.PutObject(ctx, cal.ID, "meet.ics", []byte(ics))
+	if _, err := New(db).OnPut(ctx, obj, owner); err != nil {
+		t.Fatalf("OnPut: %v", err)
+	}
+	states, _ := db.AttendeesForObject(ctx, obj.ID)
+	seen := 0
+	for _, st := range states {
+		seen++
+		switch st.Email {
+		case "zoe@example.com":
+			if st.RSVP {
+				t.Error("RSVP=FALSE attendee should record RSVP=false")
+			}
+		case "guest@elsewhere.com":
+			if !st.RSVP {
+				t.Error("RSVP defaults to true when the param is absent")
+			}
+		}
+	}
+	if seen != 2 {
+		t.Errorf("expected 2 attendee states, got %d", seen)
+	}
+}

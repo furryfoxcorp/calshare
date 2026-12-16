@@ -63,7 +63,11 @@ func (db *DB) CreateView(ctx context.Context, v *View) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	v.ID, _ = res.LastInsertId()
+	id, lerr := res.LastInsertId()
+	if lerr != nil {
+		return nil, lerr
+	}
+	v.ID = id
 	v.CreatedAt = parseTime(now)
 	v.ModifiedAt = parseTime(now)
 	return v, nil

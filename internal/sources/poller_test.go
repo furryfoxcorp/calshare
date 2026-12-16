@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -336,5 +337,52 @@ func TestEmptyFeedDoesNotDeleteEvents(t *testing.T) {
 	objs, _ := db.ListObjects(context.Background(), cal.ID)
 	if len(objs) != 2 {
 		t.Fatalf("empty feed wiped events: got %d, want 2 preserved", len(objs))
+	}
+}
+
+func TestPollCollidingUIDsKeepBothEvents(t *testing.T) {
+	// UIDs differing only in punctuation sanitize to the same href; without
+	// disambiguation one event silently overwrites the other, with a random
+	// winner per poll.
+	feed := `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//feed//EN
+BEGIN:VEVENT
+UID:meeting/a@feed
+DTSTAMP:20260101T000000Z
+DTSTART:20260704T090000Z
+SUMMARY:Slash meeting
+END:VEVENT
+BEGIN:VEVENT
+UID:meeting:a@feed
+DTSTAMP:20260101T000000Z
+DTSTART:20260705T090000Z
+SUMMARY:Colon meeting
+END:VEVENT
+END:VCALENDAR
+`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, feed)
+	}))
+	defer srv.Close()
+	db, cal := newPollerDB(t, srv.URL)
+	p := New(db, 15*time.Minute, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx := context.Background()
+
+	for i := 0; i < 2; i++ {
+		if err := p.PollOnce(ctx, cal); err != nil {
+			t.Fatalf("PollOnce %d: %v", i, err)
+		}
+		objs, _ := db.ListObjects(ctx, cal.ID)
+		if len(objs) != 2 {
+			t.Fatalf("poll %d: imported %d objects, want 2 (colliding UIDs must not overwrite)", i, len(objs))
+		}
+		if objs[0].Href == objs[1].Href {
+			t.Fatalf("poll %d: colliding hrefs %q", i, objs[0].Href)
+		}
+		blob := string(objs[0].Blob) + string(objs[1].Blob)
+		if !strings.Contains(blob, "Slash meeting") || !strings.Contains(blob, "Colon meeting") {
+			t.Fatalf("poll %d: one of the colliding events was lost:\n%s", i, blob)
+		}
 	}
 }

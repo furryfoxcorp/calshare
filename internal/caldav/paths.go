@@ -49,7 +49,11 @@ type parsed struct {
 }
 
 // parsePath splits a request path into its principal email, calendar slug, and
-// object name. Absent components are empty strings.
+// object name. Absent components are empty strings. A path that does not fit
+// the served shapes — principal (<email>), calendar collection
+// (<email>/calendars/<slug>), or object (<email>/calendars/<slug>/<name>) —
+// parses to an empty result so downstream lookups 404 instead of silently
+// resolving a different resource.
 func (b *Backend) parsePath(p string) parsed {
 	p = path.Clean(p)
 	p = strings.TrimPrefix(p, b.prefix)
@@ -58,11 +62,14 @@ func (b *Backend) parsePath(p string) parsed {
 		return parsed{}
 	}
 	parts := strings.Split(p, "/")
-	var out parsed
-	if len(parts) >= 1 {
-		out.email = parts[0]
+	if len(parts) == 1 {
+		return parsed{email: parts[0]}
 	}
-	// parts[1] is the home set segment ("calendars"); skip it.
+	if len(parts) > 4 || parts[1] != homeSetName {
+		return parsed{}
+	}
+	var out parsed
+	out.email = parts[0]
 	if len(parts) >= 3 {
 		out.slug = parts[2]
 	}

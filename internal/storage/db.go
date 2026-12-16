@@ -5,6 +5,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -20,7 +21,19 @@ type DB struct {
 // pragmas the server depends on: WAL journaling, NORMAL sync, foreign keys,
 // and a busy timeout. The caller owns Close.
 func Open(path string) (*DB, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", path)
+	// Build the DSN as a URL so a path containing ?, #, or spaces is escaped
+	// into the file URI instead of being parsed as query/fragment delimiters —
+	// an unescaped "?" would silently truncate the path and open the wrong
+	// database file.
+	u := &url.URL{
+		Scheme: "file",
+		Path:   path,
+		RawQuery: "_pragma=busy_timeout(5000)" +
+			"&_pragma=journal_mode(WAL)" +
+			"&_pragma=synchronous(NORMAL)" +
+			"&_pragma=foreign_keys(ON)",
+	}
+	dsn := u.String()
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)

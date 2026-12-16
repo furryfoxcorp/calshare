@@ -113,11 +113,15 @@ func (r *Receiver) poll(ctx context.Context) error {
 		}
 		raw := msgs[0].FindBodySection(bodySection)
 		if raw == nil {
+			// The message exists but carries no body section: there is nothing
+			// to process and a refetch will never yield one. Retire it like a
+			// processed message instead of re-polling it forever.
+			markHandled(imapFlagger{client}, set, r.cfg.ProcessedFolder, r.logger)
 			continue
 		}
-		r.process(ctx, raw)
-
-		markHandled(imapFlagger{client}, set, r.cfg.ProcessedFolder, r.logger)
+		if r.process(ctx, raw) {
+			markHandled(imapFlagger{client}, set, r.cfg.ProcessedFolder, r.logger)
+		}
 	}
 	return nil
 }
@@ -163,19 +167,23 @@ func markHandled(f messageFlagger, set imap.UIDSet, processedFolder string, logg
 	}
 }
 
-func (r *Receiver) process(ctx context.Context, raw []byte) {
+// process applies one raw message and reports whether it was terminally
+// handled (so the caller can retire it). A false result means a transient
+// failure: the message must stay unretired so the next poll retries it.
+func (r *Receiver) process(ctx context.Context, raw []byte) bool {
 	messageID := ""
 	if msg, err := mail.ReadMessage(bytes.NewReader(raw)); err == nil {
 		messageID = msg.Header.Get("Message-ID")
 	}
 	if messageID != "" {
 		if seen, _ := r.db.IMIPProcessed(ctx, messageID); seen {
-			return
+			return true
 		}
 	}
 	outcome, uid, err := ApplyReply(ctx, r.db, raw)
 	if err != nil {
-		r.logger.Warn("imip reply", "err", err, "outcome", outcome)
+		r.logger.Warn("imip reply failed; will retry", "err", err)
+		return false
 	}
 	if messageID != "" {
 		_ = r.db.MarkIMIPInbound(ctx, messageID, uid, outcome)
@@ -183,4 +191,5 @@ func (r *Receiver) process(ctx context.Context, raw []byte) {
 	if outcome == OutcomeApplied {
 		r.logger.Info("imip reply applied", "uid", uid)
 	}
+	return true
 }

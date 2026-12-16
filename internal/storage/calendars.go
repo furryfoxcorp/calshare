@@ -5,9 +5,15 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
+
+// ErrCalendarExists is returned when a calendar with the same slug is already
+// held by the user (the calendars_user_slug unique index).
+var ErrCalendarExists = errors.New("storage: calendar already exists")
 
 // Calendar mirrors a row in the calendars table.
 type Calendar struct {
@@ -59,6 +65,18 @@ func (db *DB) CreateCalendar(ctx context.Context, c *Calendar) (*Calendar, error
 	c.Ctag = "0"
 	c.SyncSeq = 0
 	now := nowUTC()
+	if c.Slug != "" {
+		// Fast, friendly path for the duplicate-MKCOL case; the INSERT below
+		// still catches the concurrent race.
+		var exists int
+		if err := db.QueryRowContext(ctx,
+			"SELECT count(*) FROM calendars WHERE user_id = ? AND slug = ?", c.UserID, c.Slug).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists > 0 {
+			return nil, ErrCalendarExists
+		}
+	}
 	res, err := db.ExecContext(ctx, `
 		INSERT INTO calendars
 			(user_id, slug, source_type, display_name, color, description, ctag,
@@ -70,6 +88,9 @@ func (db *DB) CreateCalendar(ctx context.Context, c *Calendar) (*Calendar, error
 		nullString(c.ICSURL), nullInt(c.ICSPollInterval),
 		nullString(c.ICSBasicUser), c.ICSBasicPassEnc)
 	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return nil, ErrCalendarExists
+		}
 		return nil, err
 	}
 	id, err := res.LastInsertId()
@@ -97,7 +118,7 @@ func scanCalendar(row interface{ Scan(...any) error }) (*Calendar, error) {
 		&icsURL, &pollInterval, &icsETag, &icsLastMod, &icsPolled, &icsStatus,
 		&icsErr, &icsUser, &c.ICSBasicPassEnc, &c.ICSFailCount)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err

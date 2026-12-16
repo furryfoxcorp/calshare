@@ -44,7 +44,7 @@ func (l *Logger) Record(ctx context.Context, e Entry) {
 			metaJSON = string(b)
 		}
 	}
-	_ = l.db.InsertAuditEvent(ctx, storage.AuditEvent{
+	if err := l.db.InsertAuditEvent(ctx, storage.AuditEvent{
 		ActorUserID:  e.ActorUserID,
 		ActorKind:    e.ActorKind,
 		Event:        e.Event,
@@ -52,7 +52,11 @@ func (l *Logger) Record(ctx context.Context, e Entry) {
 		TargetID:     e.TargetID,
 		MetadataJSON: metaJSON,
 		ClientIP:     e.ClientIP,
-	})
+	}); err != nil {
+		// The log line below still records the event, but a failed DB write
+		// means the queryable audit trail is incomplete — surface it.
+		l.log.Error("audit persist failed", "err", err, "event", e.Event)
+	}
 	l.log.Info("audit",
 		"audit", true,
 		"event", e.Event,

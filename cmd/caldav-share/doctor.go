@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 	"net/smtp"
 	"strconv"
@@ -106,26 +107,35 @@ func checkHTTPS(url string) error {
 // checkSMTP opens a connection to the relay and greets it.
 func checkSMTP(cfg *config.Config) error {
 	addr := cfg.SMTPHost + ":" + strconv.Itoa(cfg.SMTPPort)
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
 	var client *smtp.Client
 	var err error
 	if cfg.SMTPTLS == "implicit" {
-		conn, derr := tls.Dial("tcp", addr, &tls.Config{ServerName: cfg.SMTPHost})
+		conn, derr := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: cfg.SMTPHost})
 		if derr != nil {
 			return derr
 		}
 		client, err = smtp.NewClient(conn, cfg.SMTPHost)
 	} else {
-		client, err = smtp.Dial(addr)
+		netConn, derr := dialer.Dial("tcp", addr)
+		if derr != nil {
+			return derr
+		}
+		client, err = smtp.NewClient(netConn, cfg.SMTPHost)
 	}
 	if err != nil {
 		return err
 	}
 	defer client.Close()
 	if cfg.SMTPTLS == "starttls" {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: cfg.SMTPHost}); err != nil {
-				return err
-			}
+		// Match the sender: a relay without STARTTLS must fail the check
+		// rather than pass while the server silently delivers in plaintext.
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			return fmt.Errorf("%s does not advertise STARTTLS", cfg.SMTPHost)
+		}
+		if err := client.StartTLS(&tls.Config{ServerName: cfg.SMTPHost}); err != nil {
+			return err
 		}
 	}
 	if cfg.SMTPUser != "" {

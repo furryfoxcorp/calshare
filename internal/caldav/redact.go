@@ -23,9 +23,10 @@ var redactStructuralProps = map[string]bool{
 	"DTSTAMP": true, "SEQUENCE": true, "TRANSP": true, "STATUS": true, "CLASS": true,
 }
 
-// masterClass returns the normalized CLASS of the calendar's master component
-// (the first VEVENT/VTODO without a RECURRENCE-ID), or "" when unset.
-func masterClass(cal *goical.Calendar) string {
+// masterComponent returns the calendar's master component: the first
+// VEVENT/VTODO without a RECURRENCE-ID, or the first VEVENT/VTODO when every
+// component is an override, or nil when the calendar holds none.
+func masterComponent(cal *goical.Calendar) *goical.Component {
 	var first *goical.Component
 	for _, c := range cal.Children {
 		if c.Name != ical.CompEvent && c.Name != ical.CompTodo {
@@ -35,16 +36,16 @@ func masterClass(cal *goical.Calendar) string {
 			first = c
 		}
 		if c.Props.Get("RECURRENCE-ID") == nil {
-			return classOf(c)
+			return c
 		}
 	}
-	if first != nil {
-		return classOf(first)
-	}
-	return ""
+	return first
 }
 
 func classOf(c *goical.Component) string {
+	if c == nil {
+		return ""
+	}
 	p := c.Props.Get("CLASS")
 	if p == nil {
 		return ""
@@ -52,52 +53,68 @@ func classOf(c *goical.Component) string {
 	return strings.ToUpper(strings.TrimSpace(p.Value))
 }
 
-// redactToBusy returns a copy of cal in which every VEVENT/VTODO is reduced to
-// its structural timing/identity properties plus a generic busy SUMMARY, and
-// VALARMs are dropped. VTIMEZONE subcomponents are preserved so the retained
-// times still resolve. Used to serve a CLASS:CONFIDENTIAL object to a viewer
-// who may see that the time is busy but not the details.
-func redactToBusy(cal *goical.Calendar) *goical.Calendar {
-	out := goical.NewCalendar()
-	for name, props := range cal.Props {
-		out.Props[name] = props
+// effectiveClass returns a component's own CLASS when set, else the master's.
+// Recurrence instances may override the master's privacy (views/filter.go
+// honors per-instance CLASS the same way), so a read-only sharee must not see
+// details an instance marks private just because the master is public.
+func effectiveClass(comp, master *goical.Component) string {
+	if c := classOf(comp); c != "" {
+		return c
 	}
-	for _, child := range cal.Children {
-		switch child.Name {
-		case ical.CompEvent, ical.CompTodo:
-			red := goical.NewComponent(child.Name)
-			for pname, props := range child.Props {
-				if redactStructuralProps[strings.ToUpper(pname)] {
-					red.Props[pname] = props
-				}
-			}
-			red.Props.SetText("SUMMARY", busyLabel)
-			// Drop VALARM and any other subcomponents; they can carry detail.
-			out.Children = append(out.Children, red)
-		case "VTIMEZONE":
-			out.Children = append(out.Children, child)
-		default:
-			out.Children = append(out.Children, child)
+	return classOf(master)
+}
+
+// redactComponent returns a copy of a VEVENT/VTODO reduced to its structural
+// timing/identity properties plus a generic busy SUMMARY. VALARM subcomponents
+// are dropped; they can carry detail.
+func redactComponent(comp *goical.Component) *goical.Component {
+	red := goical.NewComponent(comp.Name)
+	for pname, props := range comp.Props {
+		if redactStructuralProps[strings.ToUpper(pname)] {
+			red.Props[pname] = props
 		}
 	}
-	return out
+	red.Props.SetText("SUMMARY", busyLabel)
+	return red
 }
 
 // redactForViewer decides whether a stored object is visible to a viewer at the
 // given access level, and returns the calendar body to serve. Owners and
-// read-write sharees see everything unchanged. A read-only sharee does not see
-// CLASS:PRIVATE events at all (keep=false), and sees CLASS:CONFIDENTIAL events
-// reduced to an opaque busy block (RFC 5545 3.8.1.3).
+// read-write sharees see everything unchanged. A read-only sharee has the
+// effective CLASS (own, else the master's) applied per component: PRIVATE
+// components are dropped entirely and CONFIDENTIAL components are reduced to
+// opaque busy blocks (RFC 5545 3.8.1.3). The object is kept when at least one
+// component survives; a calendar whose every component is private yields
+// keep=false.
 func redactForViewer(cal *goical.Calendar, level string) (keep bool, out *goical.Calendar) {
 	if level != storage.AccessRead {
 		return true, cal
 	}
-	switch masterClass(cal) {
-	case "PRIVATE":
-		return false, nil
-	case "CONFIDENTIAL":
-		return true, redactToBusy(cal)
-	default:
-		return true, cal
+	master := masterComponent(cal)
+	out = goical.NewCalendar()
+	for name, props := range cal.Props {
+		out.Props[name] = props
 	}
+	survived := false
+	for _, child := range cal.Children {
+		switch child.Name {
+		case ical.CompEvent, ical.CompTodo:
+			switch effectiveClass(child, master) {
+			case "PRIVATE":
+				continue
+			case "CONFIDENTIAL":
+				out.Children = append(out.Children, redactComponent(child))
+			default:
+				out.Children = append(out.Children, child)
+			}
+			survived = true
+		default:
+			// VTIMEZONE and other containers carry no event detail.
+			out.Children = append(out.Children, child)
+		}
+	}
+	if !survived {
+		return false, nil
+	}
+	return true, out
 }

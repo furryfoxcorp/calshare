@@ -90,7 +90,7 @@ func ETag(blob []byte) string {
 // Canonicalize is idempotent: feeding its own output back in returns
 // mutated=false.
 func Canonicalize(blob []byte) (out []byte, mutated bool, err error) {
-	cal, err := decodeCalendar(blob)
+	cal, err := Decode(blob)
 	if err != nil {
 		return nil, false, fmt.Errorf("ical: decode: %w", err)
 	}
