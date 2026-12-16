@@ -5,6 +5,8 @@
 package scheduling
 
 import (
+	"time"
+
 	goical "github.com/emersion/go-ical"
 
 	"github.com/furryfoxcorp/calshare/internal/ical"
@@ -99,6 +101,7 @@ func BuildCancel(src *goical.Calendar) (*goical.Calendar, error) {
 		if c.Name == ical.CompEvent {
 			c.Props.SetText("STATUS", "CANCELLED")
 			bumpSequence(c)
+			stampDTSTAMP(c)
 		}
 	}
 	if err := ical.BundleTimezones(out); err != nil {
@@ -116,6 +119,7 @@ func BuildReply(src *goical.Calendar, attendeeEmail, partstat string) (*goical.C
 		if c.Name != ical.CompEvent {
 			continue
 		}
+		stampDTSTAMP(c)
 		// Keep only the replying attendee, with the new PARTSTAT.
 		var kept []goical.Prop
 		for _, p := range c.Props["ATTENDEE"] {
@@ -148,4 +152,13 @@ func bumpSequence(c *goical.Component) {
 	}
 	// SEQUENCE is an INTEGER value; set it raw so no VALUE=TEXT param is added.
 	c.Props["SEQUENCE"] = []goical.Prop{{Name: "SEQUENCE", Value: itoa(seq + 1)}}
+}
+
+// stampDTSTAMP sets DTSTAMP to the current UTC time in iCalendar basic form.
+// RFC 5546 defines DTSTAMP as the moment this iCalendar object was generated;
+// a message cloned from a stored event would otherwise carry the event's
+// original DTSTAMP, and a receiver comparing equal-SEQUENCE replies by
+// DTSTAMP (RFC 5546 3.2.3) could discard a legitimately newer reply as stale.
+func stampDTSTAMP(c *goical.Component) {
+	c.Props["DTSTAMP"] = []goical.Prop{{Name: "DTSTAMP", Value: time.Now().UTC().Format("20060102T150405Z")}}
 }

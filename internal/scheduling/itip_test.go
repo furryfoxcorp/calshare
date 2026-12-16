@@ -117,3 +117,35 @@ func TestOutboundStripsScheduleStatus(t *testing.T) {
 		t.Error("attendee dropped")
 	}
 }
+
+func TestBuildReplyRefreshesDTSTAMP(t *testing.T) {
+	// RFC 5546: DTSTAMP is the moment the iTIP object was generated. A reply
+	// cloned from the stored event would otherwise carry the event's original
+	// DTSTAMP, and a receiver comparing equal-SEQUENCE replies by DTSTAMP
+	// (RFC 5546 3.2.3) could discard a legitimately newer reply as stale.
+	out, err := BuildReply(parse(t, inviteEvent), "zoe@example.com", "ACCEPTED")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := emit(t, out)
+	if strings.Contains(s, "DTSTAMP:20260101T000000Z") {
+		t.Error("REPLY should carry a fresh DTSTAMP, not the source event's")
+	}
+	if !strings.Contains(s, "DTSTAMP:") {
+		t.Error("REPLY missing DTSTAMP")
+	}
+}
+
+func TestBuildCancelRefreshesDTSTAMP(t *testing.T) {
+	out, err := BuildCancel(parse(t, inviteEvent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := emit(t, out)
+	if strings.Contains(s, "DTSTAMP:20260101T000000Z") {
+		t.Error("CANCEL should carry a fresh DTSTAMP, not the source event's")
+	}
+	if !strings.Contains(s, "DTSTAMP:") {
+		t.Error("CANCEL missing DTSTAMP")
+	}
+}
