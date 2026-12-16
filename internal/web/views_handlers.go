@@ -279,11 +279,16 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	var expires *time.Time
 	if d := r.FormValue("expires"); d != "" {
-		if t, err := time.Parse("2006-01-02", d); err == nil {
-			// Expire at the end of the chosen day, UTC.
-			end := t.Add(24*time.Hour - time.Second)
-			expires = &end
+		t, err := time.Parse("2006-01-02", d)
+		if err != nil {
+			// Silently ignoring a malformed date would create a token with NO
+			// expiry — the opposite of what the user asked for.
+			http.Error(w, "expiry must be a date (YYYY-MM-DD)", http.StatusBadRequest)
+			return
 		}
+		// Expire at the end of the chosen day, UTC.
+		end := t.Add(24*time.Hour - time.Second)
+		expires = &end
 	}
 	secret, err := storage.NewShareTokenSecret()
 	if err != nil {

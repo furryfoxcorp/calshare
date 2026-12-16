@@ -4,9 +4,11 @@
 package web
 
 import (
+	"bytes"
 	"embed"
 	"html/template"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -176,10 +178,17 @@ func (s *Server) render(w http.ResponseWriter, name string, p page) {
 		http.Error(w, "template not found", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := t.ExecuteTemplate(w, "layout", p); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	// Render into a buffer first: a failure partway through execution would
+	// otherwise append error text into an already-200 HTML stream and leak
+	// template internals to the client.
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, "layout", p); err != nil {
+		slog.Error("template render failed", "template", name, "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write(buf.Bytes())
 }
 
 // audited records an audit event for the current request, resolving the actor

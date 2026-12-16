@@ -51,10 +51,20 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 
 	basicUser := strings.TrimSpace(r.FormValue("basic_user"))
 	var passEnc []byte
-	if pass := r.FormValue("basic_pass"); pass != "" && len(s.dataKey) == 32 {
-		if enc, err := secret.Encrypt(s.dataKey, []byte(pass)); err == nil {
-			passEnc = enc
+	if pass := r.FormValue("basic_pass"); pass != "" {
+		// Credentials the user supplied must either be stored or the request
+		// must fail — silently dropping them leaves a subscription that polls
+		// with no auth and looks configured to the user.
+		if len(s.dataKey) != 32 {
+			http.Error(w, "server cannot store credentials (data key misconfigured)", http.StatusInternalServerError)
+			return
 		}
+		enc, err := secret.Encrypt(s.dataKey, []byte(pass))
+		if err != nil {
+			http.Error(w, "could not protect credentials", http.StatusInternalServerError)
+			return
+		}
+		passEnc = enc
 	}
 
 	cal, err := s.db.CreateCalendar(r.Context(), &storage.Calendar{

@@ -257,12 +257,22 @@ func requestLogger(logger *slog.Logger, next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r)
 		logger.Info("http",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", logPath(r.URL.Path),
 			"status", sw.status,
 			"dur_ms", time.Since(start).Milliseconds(),
 			"remote_ip", r.RemoteAddr,
 		)
 	})
+}
+
+// logPath redacts the bearer secret in share-link URLs. A share token is a
+// credential (only its hash is stored), so request logs must not become a
+// copy of every active subscription token.
+func logPath(p string) string {
+	if p == "/share" || strings.HasPrefix(p, "/share/") {
+		return "/share/[redacted]"
+	}
+	return p
 }
 
 type statusWriter struct {
