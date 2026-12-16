@@ -154,7 +154,14 @@ func (b *Backend) CreateCalendar(ctx context.Context, cal *caldav.Calendar) erro
 		Description:   cal.Description,
 		SupportsVTODO: supportsVTODO,
 	})
-	return err
+	if err != nil {
+		if errors.Is(err, storage.ErrCalendarExists) {
+			// RFC 4918 §9.3.1: the collection already exists.
+			return webdav.NewHTTPError(http.StatusMethodNotAllowed, errors.New("calendar already exists"))
+		}
+		return err
+	}
+	return nil
 }
 
 // ListCalendars returns the authenticated user's calendars.
@@ -186,7 +193,7 @@ func (b *Backend) GetCalendar(ctx context.Context, path string) (*caldav.Calenda
 }
 
 func decodeCalendar(blob []byte) (*goical.Calendar, error) {
-	return goical.NewDecoder(bytes.NewReader(blob)).Decode()
+	return ical.Decode(blob)
 }
 
 // toObject builds a CalendarObject for a viewer at the given access level,
@@ -203,15 +210,20 @@ func (b *Backend) toObject(email, slug, level string, o *storage.Object) (co cal
 		return caldav.CalendarObject{}, false, nil
 	}
 	etag := o.ETag
-	length := o.SizeBytes
+	// go-webdav serves the body by re-encoding the decoded calendar with
+	// go-ical's Encoder, which does NOT fold content lines, while the stored
+	// blob was folded by ical.Emit. Declaring the stored size would overstate
+	// Content-Length for any object with lines longer than 75 octets and
+	// truncate the response, so measure the body that will actually be sent.
+	var buf bytes.Buffer
+	if eerr := goical.NewEncoder(&buf).Encode(served); eerr != nil {
+		return caldav.CalendarObject{}, false, eerr
+	}
+	length := int64(buf.Len())
 	if served != cal {
-		// Redacted body: recompute size, and vary the ETag so a sync client
-		// never confuses the busy block with the full object it might later be
-		// entitled to.
-		if blob, eerr := ical.Emit(served); eerr == nil {
-			length = int64(len(blob))
-			etag = ical.ETag(blob)
-		}
+		// Redacted body: vary the ETag so a sync client never confuses the
+		// busy block with the full object it might later be entitled to.
+		etag = ical.ETag(buf.Bytes())
 	}
 	return caldav.CalendarObject{
 		Path:          b.objectPath(email, slug, o.Href),
@@ -297,6 +309,13 @@ func (b *Backend) PutCalendarObject(ctx context.Context, path string, cal *goica
 	if err != nil {
 		return nil, err
 	}
+	// The response path must carry the owner's canonical email: the request
+	// path is matched case-insensitively, so echoing the request's spelling
+	// would hand sync clients a second URL for the same resource.
+	owner, err := b.db.UserByID(ctx, calRow.UserID)
+	if err != nil {
+		return nil, err
+	}
 
 	blob, err := ical.Emit(cal)
 	if err != nil {
@@ -347,7 +366,7 @@ func (b *Backend) PutCalendarObject(ctx context.Context, path string, cal *goica
 		switch {
 		case errors.Is(err, storage.ErrPreconditionFailed):
 			return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, err)
-		case errors.Is(err, storage.ErrUIDConflict):
+		case errors.Is(err, storage.ErrUIDConflict), errors.Is(err, storage.ErrUIDChanged):
 			return nil, webdav.NewHTTPError(http.StatusConflict, err)
 		case errors.Is(err, storage.ErrComponentSwap):
 			return nil, webdav.NewHTTPError(http.StatusConflict, err)
@@ -360,12 +379,17 @@ func (b *Backend) PutCalendarObject(ctx context.Context, path string, cal *goica
 	// Failures here must not fail the PUT itself.
 	if b.sched != nil && obj.HasScheduling {
 		if authed, aerr := authedUser(ctx); aerr == nil {
-			_, _ = b.sched.OnPut(ctx, obj, authed)
+			if res, oerr := b.sched.OnPut(ctx, obj, authed); oerr == nil && res != nil && res.Updated != nil {
+				// Scheduling re-stored the object with SCHEDULE-STATUS
+				// annotations; respond with the post-annotation ETag or the
+				// client's next If-Match would fail.
+				obj = res.Updated
+			}
 		}
 	}
 
 	return &caldav.CalendarObject{
-		Path:          b.objectPath(p.email, calRow.Slug, obj.Href),
+		Path:          b.objectPath(owner.Email, calRow.Slug, obj.Href),
 		ModTime:       obj.ModifiedAt,
 		ContentLength: obj.SizeBytes,
 		ETag:          obj.ETag,

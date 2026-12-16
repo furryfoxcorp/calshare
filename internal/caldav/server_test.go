@@ -2,6 +2,7 @@ package caldav
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -569,5 +570,81 @@ func TestDeactivatedUserRejectedOnCalDAV(t *testing.T) {
 	res := f.do(t, "PROPFIND", "/dav/"+testEmail+"/", "", map[string]string{"Depth": "0"})
 	if res.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("deactivated user CalDAV status = %d, want 401", res.StatusCode)
+	}
+}
+
+func TestReadOnlyShareRedactsPerInstanceClass(t *testing.T) {
+	// A recurrence instance may override the master's CLASS. A read-only
+	// sharee must not see a PRIVATE instance's details just because the
+	// master is public (RFC 5545 3.8.1.3, applied per component).
+	f := newFixture(t)
+	ctx := context.Background()
+	grantee, _ := f.db.UpsertUserOnLogin(ctx, "g", "zoe@example.com", "Zoe")
+	const granteePass = "zoe-device-000000"
+	f.db.CreateAppPassword(ctx, grantee.ID, "Zoe Mac", granteePass)
+
+	base := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/"
+	mixed := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\n" +
+		"BEGIN:VEVENT\r\nUID:mixed\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\n" +
+		"RRULE:FREQ=DAILY;COUNT=2\r\nSUMMARY:PUBLIC-master\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nUID:mixed\r\nRECURRENCE-ID:20260106T090000Z\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260106T090000Z\r\nDTEND:20260106T100000Z\r\n" +
+		"CLASS:PRIVATE\r\nSUMMARY:SECRET-instance\r\nDESCRIPTION:SECRET-desc\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n"
+	f.do(t, "PUT", base+"mixed.ics", mixed, map[string]string{"Content-Type": "text/calendar"})
+	f.db.GrantCalendarAccess(ctx, f.cal.ID, grantee.ID, storage.AccessRead)
+
+	req := httptest.NewRequest("GET", base+"mixed.ics", nil)
+	req.SetBasicAuth("zoe@example.com", granteePass)
+	w := httptest.NewRecorder()
+	f.srv.Handler().ServeHTTP(w, req)
+	res := w.Result()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200 (public master survives)", res.StatusCode)
+	}
+	got := body(t, res)
+	if !strings.Contains(got, "PUBLIC-master") {
+		t.Errorf("public master detail missing:\n%s", got)
+	}
+	for _, secret := range []string{"SECRET-instance", "SECRET-desc"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("PRIVATE instance detail leaked to a read-only sharee:\n%s", got)
+		}
+	}
+
+	// The owner still sees everything.
+	if owner := body(t, f.do(t, "GET", base+"mixed.ics", "", nil)); !strings.Contains(owner, "SECRET-instance") {
+		t.Errorf("owner lost the private instance:\n%s", owner)
+	}
+}
+
+func TestGetContentLengthMatchesBody(t *testing.T) {
+	// go-webdav serves the body by re-encoding the decoded calendar with
+	// go-ical's Encoder, which does not fold lines, while the stored blob is
+	// folded. Content-Length must describe the bytes actually sent, or every
+	// object with lines over 75 octets truncates.
+	f := newFixture(t)
+	long := strings.Repeat("x", 200)
+	ics := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nBEGIN:VEVENT\r\nUID:long\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\nSUMMARY:" + long + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	objPath := "/dav/" + testEmail + "/calendars/" + f.cal.Slug + "/long.ics"
+	f.do(t, "PUT", objPath, ics, map[string]string{"Content-Type": "text/calendar"})
+
+	res := f.do(t, "GET", objPath, "", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d", res.StatusCode)
+	}
+	got := body(t, res)
+	declared := res.Header.Get("Content-Length")
+	if declared == "" {
+		t.Fatal("GET missing Content-Length")
+	}
+	var n int
+	if _, err := fmt.Sscanf(declared, "%d", &n); err != nil {
+		t.Fatalf("bad Content-Length %q", declared)
+	}
+	if n != len(got) {
+		t.Errorf("Content-Length = %d but body is %d bytes (folded vs unfolded mismatch)", n, len(got))
+	}
+	if !strings.Contains(got, long) {
+		t.Errorf("long summary lost from body")
 	}
 }
