@@ -5,8 +5,9 @@
 package sources
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -294,7 +296,7 @@ func (p *Poller) PollOnce(ctx context.Context, c *storage.Calendar) error {
 // sync diffs the feed's events against stored objects: upsert each VEVENT UID,
 // delete objects no longer present.
 func (p *Poller) sync(ctx context.Context, c *storage.Calendar, body []byte) error {
-	feed, err := goical.NewDecoder(bytes.NewReader(body)).Decode()
+	feed, err := ical.Decode(body)
 	if err != nil {
 		return err
 	}
@@ -322,10 +324,18 @@ func (p *Poller) sync(ctx context.Context, c *storage.Calendar, body []byte) err
 		return nil
 	}
 
+	uids := make([]string, 0, len(byUID))
+	for uid := range byUID {
+		uids = append(uids, uid)
+	}
+	sort.Strings(uids)
+	hrefs := uniqueHrefs(uids)
+
 	seen := map[string]bool{}
-	for uid, comps := range byUID {
-		href := sanitizeHref(uid) + ".ics"
+	for _, uid := range uids {
+		href := hrefs[uid]
 		seen[href] = true
+		comps := byUID[uid]
 
 		cal := goical.NewCalendar()
 		cal.Props.SetText("VERSION", "2.0")
@@ -354,6 +364,29 @@ func (p *Poller) sync(ctx context.Context, c *storage.Calendar, body []byte) err
 		}
 	}
 	return nil
+}
+
+// uniqueHrefs maps each UID to a distinct object href. sanitizeHref collapses
+// punctuation, so two UIDs can sanitize to the same href — without
+// disambiguation one event would silently overwrite the other, with a random
+// winner per poll because map iteration order is random. Colliding UIDs get a
+// deterministic short-hash suffix (computed over sorted input) so the mapping
+// is stable across polls.
+func uniqueHrefs(uids []string) map[string]string {
+	counts := make(map[string]int, len(uids))
+	for _, uid := range uids {
+		counts[sanitizeHref(uid)]++
+	}
+	out := make(map[string]string, len(uids))
+	for _, uid := range uids {
+		base := sanitizeHref(uid)
+		if counts[base] > 1 {
+			sum := sha256.Sum256([]byte(uid))
+			base += "-" + hex.EncodeToString(sum[:4])
+		}
+		out[uid] = base + ".ics"
+	}
+	return out
 }
 
 // NormalizeFeedURL rewrites a webcal:// or webcals:// subscription URL (what
