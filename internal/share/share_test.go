@@ -55,11 +55,19 @@ func newSetup(t *testing.T, password string) *setup {
 
 func (s *setup) get(t *testing.T, path string, basic bool, pass string) *http.Response {
 	t.Helper()
+	return s.getWithHeaders(t, path, basic, pass, nil)
+}
+
+func (s *setup) getWithHeaders(t *testing.T, path string, basic bool, pass string, headers map[string]string) *http.Response {
+	t.Helper()
 	mux := http.NewServeMux()
 	s.srv.Register(mux)
 	req := httptest.NewRequest("GET", path, nil)
 	if basic {
 		req.SetBasicAuth("ignored", pass)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
@@ -271,5 +279,125 @@ func TestShareDeactivatedOwnerIs404(t *testing.T) {
 	res := s.get(t, "/share/"+s.secret+".ics", false, "")
 	if res.StatusCode != http.StatusNotFound {
 		t.Fatalf("deactivated owner share status = %d, want 404", res.StatusCode)
+	}
+}
+
+func TestShareViewNameWithCRServesFeed(t *testing.T) {
+	// A view name carrying a raw CR must not break the feed. go-ical escapes LF
+	// in TEXT values but not CR, and its encoder rejects values containing either,
+	// so unsanitized CR made Emit fail and every fetch 500.
+	db, err := storage.Open(filepath.Join(t.TempDir(), "cr.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ctx := context.Background()
+	if _, err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := db.UpsertUserOnLogin(ctx, "s", "owner@example.com", "Owner")
+	cal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: u.ID, DisplayName: "Home"})
+	db.PutObject(ctx, cal.ID, "e1.ics", []byte(event("e1", "Therapy")))
+	view, _ := db.CreateView(ctx, &storage.View{UserID: u.ID, Name: "Team\rCalendar", Preset: "titles"})
+	db.SetViewCalendar(ctx, &storage.ViewCalendar{ViewID: view.ID, CalendarID: cal.ID})
+	secret, _ := storage.NewShareTokenSecret()
+	db.CreateShareToken(ctx, view.ID, "Zoe", secret, "", nil)
+
+	srv := NewServer(db)
+	srv.now = func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
+	mux := http.NewServeMux()
+	srv.Register(mux)
+	req := httptest.NewRequest("GET", "/share/"+secret+".ics", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	res := w.Result()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (CR in view name must not 500 the feed)", res.StatusCode)
+	}
+	out, _ := io.ReadAll(res.Body)
+	if !contains(string(out), "BEGIN:VEVENT") {
+		t.Errorf("event missing from feed:\n%s", out)
+	}
+	if !contains(string(out), "TeamCalendar") || contains(string(out), "Team\rCalendar") {
+		t.Errorf("expected CR stripped from X-WR-CALNAME:\n%q", string(out))
+	}
+}
+
+func TestShareConditionalGet(t *testing.T) {
+	s := newSetup(t, "")
+	first := s.get(t, "/share/"+s.secret+".ics", false, "")
+	etag := first.Header.Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag on first fetch")
+	}
+	path := "/share/" + s.secret + ".ics"
+
+	cases := []struct {
+		name   string
+		header string
+		want   int
+	}{
+		{"exact strong match", etag, http.StatusNotModified},
+		{"weak form of same tag", "W/" + etag, http.StatusNotModified},
+		{"candidate list containing match", `"stale", ` + etag, http.StatusNotModified},
+		{"star", "*", http.StatusNotModified},
+		{"non-matching tag", `"deadbeef"`, http.StatusOK},
+		{"empty header", "", http.StatusOK},
+	}
+	for _, tc := range cases {
+		h := map[string]string{}
+		if tc.header != "" {
+			h["If-None-Match"] = tc.header
+		}
+		res := s.getWithHeaders(t, path, false, "", h)
+		if res.StatusCode != tc.want {
+			t.Errorf("%s: status = %d, want %d", tc.name, res.StatusCode, tc.want)
+		}
+	}
+}
+
+func TestEtagMatchUnit(t *testing.T) {
+	cases := []struct {
+		header, etag string
+		want         bool
+	}{
+		{"", `"a"`, false},
+		{"*", `"a"`, true},
+		{`"a"`, `"a"`, true},
+		{`W/"a"`, `"a"`, true},
+		{`"a"`, `W/"a"`, true},
+		{`"b", "a"`, `"a"`, true},
+		{`"b"`, `"a"`, false},
+		{"garbage", `"a"`, false},
+	}
+	for _, tc := range cases {
+		if got := etagMatch(tc.header, tc.etag); got != tc.want {
+			t.Errorf("etagMatch(%q, %q) = %v, want %v", tc.header, tc.etag, got, tc.want)
+		}
+	}
+}
+
+func TestShareAccessCountSkips304(t *testing.T) {
+	// Only responses that serve content count as accesses; a conditional 304
+	// must not move last_accessed or bump access_count.
+	s := newSetup(t, "")
+	path := "/share/" + s.secret + ".ics"
+	first := s.get(t, path, false, "")
+	etag := first.Header.Get("ETag")
+
+	s.getWithHeaders(t, path, false, "", map[string]string{"If-None-Match": etag})
+
+	tokens, err := s.db.TokensForView(context.Background(), s.view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tokens) != 1 {
+		t.Fatalf("expected 1 token, got %d", len(tokens))
+	}
+	if tokens[0].AccessCount != 1 {
+		t.Errorf("access_count = %d after one 200 and one 304, want 1", tokens[0].AccessCount)
+	}
+	if tokens[0].LastAccessedAt == nil {
+		t.Error("last_accessed_at should be set by the 200")
 	}
 }
