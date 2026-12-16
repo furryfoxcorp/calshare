@@ -140,3 +140,15 @@ func TestParsePreservesUnknownProps(t *testing.T) {
 		t.Errorf("X-CUSTOM-THING not preserved: %q", got)
 	}
 }
+
+func TestDecodeRecoversFromDecoderPanic(t *testing.T) {
+	// go-ical panics on certain malformed content lines — e.g. an illegal
+	// character after a quoted parameter value — instead of returning an
+	// error. Such input arrives from untrusted sources (email attachments in
+	// ApplyReply, remote ICS feeds in the poller), so Decode must convert the
+	// panic into an error rather than crash the process.
+	blob := wrap("BEGIN:VEVENT\r\nUID:x\r\nATTENDEE;CN=\"x\"Y:mailto:a@b.c\r\nEND:VEVENT\r\n")
+	if _, err := Decode(blob); err == nil {
+		t.Fatal("Decode: expected error for input that panics go-ical's decoder")
+	}
+}

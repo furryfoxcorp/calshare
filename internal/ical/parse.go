@@ -18,11 +18,12 @@ var (
 	ErrMultipleUIDs = errors.New("ical: multiple UIDs in one resource")
 )
 
-// decodeCalendar decodes an iCalendar blob, converting any panic raised inside
-// go-ical's decoder (some malformed content lines, e.g. a property with
-// parameters but no colon, panic rather than error) into a returned error so a
-// bad PUT body or a bad remote feed line cannot crash the process.
-func decodeCalendar(blob []byte) (cal *goical.Calendar, err error) {
+// Decode decodes an iCalendar blob, converting any panic raised inside go-ical's
+// decoder (some malformed content lines, e.g. a property with parameters but no
+// colon, or an illegal character after a quoted param value, panic rather than
+// error) into a returned error so a bad PUT body, a malicious email attachment,
+// or a bad remote feed line cannot crash the process.
+func Decode(blob []byte) (cal *goical.Calendar, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			cal = nil
@@ -36,7 +37,7 @@ func decodeCalendar(blob []byte) (cal *goical.Calendar, err error) {
 // fields. It enforces one resource = one component type = one UID, allowing
 // RECURRENCE-ID overrides that share the master UID.
 func Parse(blob []byte) (*Object, error) {
-	cal, err := decodeCalendar(blob)
+	cal, err := Decode(blob)
 	if err != nil {
 		return nil, fmt.Errorf("ical: decode: %w", err)
 	}
@@ -367,6 +368,23 @@ func (o *Object) Private() bool {
 	switch o.Class() {
 	case "PRIVATE", "CONFIDENTIAL":
 		return true
+	}
+	return false
+}
+
+// PrivateAnywhere reports whether the master or ANY instance component carries
+// CLASS:PRIVATE. Recurrence instances may override the master's privacy, and
+// an occurrence cannot be mapped back to its source component, so callers
+// that expose per-time data (free/busy) hide the whole object rather than
+// risk leaking a private instance's time.
+func (o *Object) PrivateAnywhere() bool {
+	if o.Class() == "PRIVATE" {
+		return true
+	}
+	for _, c := range timedComponents(o.Cal) {
+		if strings.ToUpper(strings.TrimSpace(textProp(c, "CLASS"))) == "PRIVATE" {
+			return true
+		}
 	}
 	return false
 }
