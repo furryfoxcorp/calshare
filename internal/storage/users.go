@@ -122,9 +122,11 @@ func (db *DB) UserByEmail(ctx context.Context, email string) (*User, error) {
 // SearchUsers finds users whose email or display name contains q
 // (case-insensitive). An empty query returns all users.
 func (db *DB) SearchUsers(ctx context.Context, q string) ([]User, error) {
-	like := "%" + strings.ToLower(q) + "%"
+	// Escape LIKE metacharacters so a query of "%" or "_" matches literally
+	// instead of acting as a wildcard (which would enumerate the directory).
+	like := "%" + escapeLike(strings.ToLower(q)) + "%"
 	rows, err := db.QueryContext(ctx,
-		"SELECT "+userCols+" FROM users WHERE LOWER(email) LIKE ? OR LOWER(display_name) LIKE ? ORDER BY display_name",
+		"SELECT "+userCols+" FROM users WHERE LOWER(email) LIKE ? ESCAPE '\\' OR LOWER(display_name) LIKE ? ESCAPE '\\' ORDER BY display_name",
 		like, like)
 	if err != nil {
 		return nil, err
@@ -139,6 +141,12 @@ func (db *DB) SearchUsers(ctx context.Context, q string) ([]User, error) {
 		out = append(out, *u)
 	}
 	return out, rows.Err()
+}
+
+// escapeLike escapes the LIKE metacharacters (\, %, _) so user input matches
+// literally under an ESCAPE '\' clause.
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
 // AllUsers returns every user, for the admin page.

@@ -148,7 +148,11 @@ func (db *DB) putObject(ctx context.Context, calendarID int64, href string, blob
 		if err != nil {
 			return nil, err
 		}
-		existingID, _ = res.LastInsertId()
+		id, lerr := res.LastInsertId()
+		if lerr != nil {
+			return nil, lerr
+		}
+		existingID = id
 		createdAt = now
 	}
 

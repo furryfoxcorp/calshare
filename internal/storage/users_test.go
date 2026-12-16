@@ -270,3 +270,46 @@ func TestUsersDueForPurgeAndAdminGuards(t *testing.T) {
 		t.Fatalf("IsLastAdmin on a nonexistent user should surface ErrNotFound, got %v", err)
 	}
 }
+
+func TestSearchUsersEscapesLikeWildcards(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	db.UpsertUserOnLogin(ctx, "s1", "alice@example.com", "Alice")
+	db.UpsertUserOnLogin(ctx, "s2", "bobsmith@example.com", "Bob Smith")
+
+	// "%" must match literally, not act as a wildcard returning every user.
+	got, err := db.SearchUsers(ctx, "%")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Errorf("query %% returned %d users, want 0 (wildcard not escaped)", len(got))
+	}
+
+	// "_" must not match any single character.
+	got, err = db.SearchUsers(ctx, "_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Errorf("query _ returned %d users, want 0", len(got))
+	}
+
+	// A literal substring still matches.
+	got, err = db.SearchUsers(ctx, "smith")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Email != "bobsmith@example.com" {
+		t.Errorf("literal search broke: %+v", got)
+	}
+
+	// An empty query still returns everyone.
+	got, err = db.SearchUsers(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Errorf("empty query returned %d users, want 2", len(got))
+	}
+}
