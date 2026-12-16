@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	goical "github.com/emersion/go-ical"
+	"github.com/furryfoxcorp/calshare/internal/ical"
 )
 
 // Envelope holds the addressing and content for one iMIP message.
@@ -88,9 +88,12 @@ func textSummary(e Envelope) string {
 	}
 	summary, when := eventDetails(e.ICal)
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s an event.\r\n\r\n", e.From, verb)
+	// The summary comes from event data and may carry newlines (the decoder
+	// unescapes \n); keep it on one line so it cannot forge lines inside the
+	// text part.
+	fmt.Fprintf(&b, "%s %s an event.\r\n\r\n", headerSafe(e.From), verb)
 	if summary != "" {
-		fmt.Fprintf(&b, "Event: %s\r\n", summary)
+		fmt.Fprintf(&b, "Event: %s\r\n", headerSafe(summary))
 	}
 	if when != "" {
 		fmt.Fprintf(&b, "When: %s\r\n", when)
@@ -102,7 +105,7 @@ func textSummary(e Envelope) string {
 // eventDetails pulls a SUMMARY and a human start time out of an iCalendar body
 // for the text part and subject line.
 func eventDetails(ics []byte) (summary, when string) {
-	cal, err := goical.NewDecoder(bytes.NewReader(ics)).Decode()
+	cal, err := ical.Decode(ics)
 	if err != nil {
 		return "", ""
 	}

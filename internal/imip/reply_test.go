@@ -3,6 +3,7 @@ package imip
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -227,5 +228,105 @@ func TestApplyReplyDistinctInboxPerAttendee(t *testing.T) {
 	inbox, _ := db.InboxForUser(ctx, owner.ID)
 	if len(inbox) != 2 {
 		t.Fatalf("organizer inbox has %d objects, want 2 (one per attendee): %+v", len(inbox), inbox)
+	}
+}
+
+func TestApplyReplyMaliciousAttachmentDoesNotPanic(t *testing.T) {
+	// A crafted attachment can make go-ical's decoder panic. ApplyReply must
+	// report malformed, not take the process down.
+	db, _ := newDB(t)
+	raw := Build(Envelope{
+		From:      "guest@elsewhere.com",
+		To:        "replies@example.com",
+		Subject:   "Re: Planning",
+		MessageID: "<reply-panic@example.com>",
+		Method:    "REPLY",
+		ICal:      []byte("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:meet-1\r\nATTENDEE;CN=\"x\"Y:mailto:guest@elsewhere.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+		Date:      time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC),
+	})
+	outcome, _, err := ApplyReply(context.Background(), db, raw)
+	if err != nil {
+		t.Fatalf("ApplyReply returned error: %v", err)
+	}
+	if outcome != OutcomeMalformed {
+		t.Errorf("outcome = %q, want malformed", outcome)
+	}
+}
+
+func TestApplyReplyPicksMatchingAttendee(t *testing.T) {
+	// Outlook-style clients echo every attendee in a REPLY; the replying
+	// attendee's line may not come first. The reply must be matched by the
+	// verified From address, not by property position.
+	db, owner := newDB(t)
+	ctx := context.Background()
+	cal, _ := db.CreateCalendar(ctx, &storage.Calendar{UserID: owner.ID, DisplayName: "Home"})
+	twoAttendees := strings.Replace(storedInvite,
+		"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest@elsewhere.com",
+		"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest@elsewhere.com\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:zoe@example.com", 1)
+	obj, err := db.PutObject(ctx, cal.ID, "meet.ics", []byte(twoAttendees))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, email := range []string{"guest@elsewhere.com", "zoe@example.com"} {
+		if err := db.UpsertAttendeeState(ctx, &storage.AttendeeState{
+			ObjectID: obj.ID, Email: email, Partstat: "NEEDS-ACTION",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The REPLY echoes both attendees (guest's line first) but is sent by zoe,
+	// who declines.
+	replyBody := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//c//EN\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:meet-1\r\nSEQUENCE:0\r\nDTSTAMP:20260102T000000Z\r\nORGANIZER:mailto:owner@example.com\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest@elsewhere.com\r\nATTENDEE;PARTSTAT=DECLINED:mailto:zoe@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	raw := Build(Envelope{
+		From:      "zoe@example.com",
+		To:        "replies@example.com",
+		Subject:   "Re: Planning",
+		MessageID: "<reply-zoe@example.com>",
+		Method:    "REPLY",
+		ICal:      []byte(replyBody),
+		Date:      time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC),
+	})
+	outcome, _, err := ApplyReply(ctx, db, raw)
+	if err != nil {
+		t.Fatalf("ApplyReply: %v", err)
+	}
+	if outcome != OutcomeApplied {
+		t.Fatalf("outcome = %q, want applied", outcome)
+	}
+	states, _ := db.AttendeesForObject(ctx, obj.ID)
+	for _, st := range states {
+		switch st.Email {
+		case "zoe@example.com":
+			if st.Partstat != "DECLINED" {
+				t.Errorf("zoe partstat = %q, want DECLINED", st.Partstat)
+			}
+		case "guest@elsewhere.com":
+			if st.Partstat != "NEEDS-ACTION" {
+				t.Errorf("guest partstat = %q, want untouched NEEDS-ACTION", st.Partstat)
+			}
+		}
+	}
+}
+
+func TestTextSummaryStripsNewlines(t *testing.T) {
+	// Property values arrive from the decoder in escaped form, but the text
+	// part must never carry raw CR/LF from event data: headerSafe keeps the
+	// summary on one line even if an unescaped value ever reaches it.
+	ics := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Line1\\nLine2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	got := textSummary(Envelope{From: "o@example.com", Method: "REQUEST", ICal: []byte(ics)})
+	eventLine := ""
+	for _, line := range strings.Split(got, "\r\n") {
+		if strings.HasPrefix(line, "Event: ") {
+			eventLine = line
+		}
+	}
+	if eventLine != "Event: Line1\\nLine2" {
+		t.Errorf("summary must stay on one escaped line, got %q", eventLine)
+	}
+	// No forged extra lines beyond the fixed template (greeting, blank, event
+	// line, blank, footer — five CRLFs; no DTSTART so no "When" line).
+	if n := strings.Count(got, "\r\n"); n != 5 {
+		t.Errorf("unexpected line count %d — summary forged a line:\n%q", n, got)
 	}
 }

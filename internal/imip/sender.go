@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/smtp"
 	"strconv"
 	"time"
@@ -123,6 +124,15 @@ func (s *Sender) handleFailure(ctx context.Context, m *storage.IMIPMessage, caus
 	_ = s.db.MarkIMIPRetry(ctx, m.ID, s.now().Add(backoff), cause.Error())
 }
 
+// smtpDialTimeout bounds the TCP/TLS handshake. smtpTotalTimeout bounds the
+// whole SMTP transaction: net/smtp has no timeouts of its own, so a relay that
+// accepts the connection and then stalls would otherwise block the drain loop
+// forever — and a send slower than the claim lease would get double-delivered.
+const (
+	smtpDialTimeout  = 30 * time.Second
+	smtpTotalTimeout = 2 * time.Minute
+)
+
 // smtpSend delivers one message over SMTP, honoring the TLS mode.
 func smtpSend(cfg SMTPConfig, from, to string, msg []byte) error {
 	addr := cfg.Host + ":" + strconv.Itoa(cfg.Port)
@@ -130,12 +140,14 @@ func smtpSend(cfg SMTPConfig, from, to string, msg []byte) error {
 	if cfg.User != "" {
 		auth = smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
 	}
+	dialer := &net.Dialer{Timeout: smtpDialTimeout}
 
 	if cfg.TLS == "implicit" {
-		conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: cfg.Host})
+		conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: cfg.Host})
 		if err != nil {
 			return err
 		}
+		_ = conn.SetDeadline(time.Now().Add(smtpTotalTimeout))
 		client, err := smtp.NewClient(conn, cfg.Host)
 		if err != nil {
 			return err
@@ -144,16 +156,28 @@ func smtpSend(cfg SMTPConfig, from, to string, msg []byte) error {
 		return deliver(client, auth, from, to, msg)
 	}
 
-	client, err := smtp.Dial(addr)
+	netConn, err := dialer.Dial("tcp", addr)
 	if err != nil {
+		return err
+	}
+	// Bound the whole transaction on the socket. The deadline survives the
+	// StartTLS upgrade because the TLS connection wraps this one.
+	_ = netConn.SetDeadline(time.Now().Add(smtpTotalTimeout))
+	client, err := smtp.NewClient(netConn, cfg.Host)
+	if err != nil {
+		netConn.Close()
 		return err
 	}
 	defer client.Close()
 	if cfg.TLS != "none" {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: cfg.Host}); err != nil {
-				return err
-			}
+		// A relay that does not offer STARTTLS must not receive credentials or
+		// message content in the clear: fail instead of silently downgrading.
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			return fmt.Errorf("smtp: %s does not advertise STARTTLS; refusing plaintext delivery", cfg.Host)
+		}
+		if err := client.StartTLS(&tls.Config{ServerName: cfg.Host}); err != nil {
+			return err
 		}
 	}
 	return deliver(client, auth, from, to, msg)

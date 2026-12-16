@@ -32,26 +32,32 @@ const (
 // ApplyReply parses a raw RFC 5322 message, finds an iTIP REPLY, and updates
 // the matching event's attendee state. It returns the outcome and the event
 // UID (when found). It is the testable core of the IMAP receiver.
+//
+// Error contract: a non-nil error means a transient or internal failure — the
+// message was NOT applied and the receiver must leave it unretired for a
+// retry. Terminal parse outcomes (malformed, no_match, unauthorized, stale)
+// always come back with a nil error, because retrying the same message cannot
+// change them.
 func ApplyReply(ctx context.Context, db *storage.DB, raw []byte) (outcome, uid string, err error) {
 	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
-		return OutcomeMalformed, "", err
+		return OutcomeMalformed, "", nil
 	}
 	calBytes, err := findCalendarPart(msg.Header.Get("Content-Type"), msg.Body)
 	if err != nil || calBytes == nil {
-		return OutcomeMalformed, "", err
+		return OutcomeMalformed, "", nil
 	}
 
-	cal, err := goical.NewDecoder(bytes.NewReader(calBytes)).Decode()
+	cal, err := ical.Decode(calBytes)
 	if err != nil {
-		return OutcomeMalformed, "", err
+		return OutcomeMalformed, "", nil
 	}
 	method := ""
 	if p := cal.Props.Get("METHOD"); p != nil {
 		method = strings.ToUpper(p.Value)
 	}
 	if method != "REPLY" {
-		return OutcomeMalformed, "", errors.New("not a REPLY")
+		return OutcomeMalformed, "", nil
 	}
 
 	var event *goical.Component
@@ -62,30 +68,18 @@ func ApplyReply(ctx context.Context, db *storage.DB, raw []byte) (outcome, uid s
 		}
 	}
 	if event == nil {
-		return OutcomeMalformed, "", errors.New("no VEVENT in reply")
+		return OutcomeMalformed, "", nil
 	}
 	if p := event.Props.Get("UID"); p != nil {
 		uid = p.Value
 	}
 	if uid == "" {
-		return OutcomeMalformed, "", errors.New("reply missing UID")
+		return OutcomeMalformed, "", nil
 	}
 
-	// The replying attendee carries the new PARTSTAT.
-	var email, partstat string
-	if p := event.Props.Get("ATTENDEE"); p != nil {
-		email = mailtoAddr(p.Value)
-		if p.Params != nil {
-			partstat = p.Params.Get("PARTSTAT")
-		}
-	}
-	if email == "" || partstat == "" {
-		return OutcomeMalformed, uid, errors.New("reply missing attendee or partstat")
-	}
-
-	// Attendee-spoofing guard: the RFC 5322 From address must match the ATTENDEE
-	// whose PARTSTAT this REPLY changes. Without this check anyone who knows a
-	// UID plus an attendee address could email a forged REPLY and flip that
+	// Attendee-spoofing guard: the RFC 5322 From address must match the
+	// ATTENDEE whose PARTSTAT this REPLY changes. Without this check anyone who
+	// knows a UID plus an attendee address could email a forged REPLY and flip that
 	// attendee's status. This binding is best-effort — the From header is itself
 	// forgeable without DKIM/SPF verification, which is out of scope here — but
 	// tying the envelope sender to the iTIP ATTENDEE is what RFC 6047/6638
@@ -94,9 +88,36 @@ func ApplyReply(ctx context.Context, db *storage.DB, raw []byte) (outcome, uid s
 	if a, perr := mail.ParseAddress(msg.Header.Get("From")); perr == nil {
 		fromAddr = mailtoAddr(a.Address)
 	}
-	if fromAddr == "" || fromAddr != email {
+	if fromAddr == "" {
 		return OutcomeUnauthorized, uid, nil
 	}
+	if len(event.Props["ATTENDEE"]) == 0 {
+		return OutcomeMalformed, uid, nil
+	}
+
+	// The replying attendee carries the new PARTSTAT. Clients that echo every
+	// attendee (Outlook does) may list a different line first, so select the
+	// ATTENDEE whose address matches the verified From rather than the first
+	// one — otherwise the legitimate replying attendee is rejected.
+	var partstat string
+	matched := false
+	for _, p := range event.Props["ATTENDEE"] {
+		if mailtoAddr(p.Value) != fromAddr {
+			continue
+		}
+		matched = true
+		if p.Params != nil {
+			partstat = p.Params.Get("PARTSTAT")
+		}
+		break
+	}
+	if !matched {
+		return OutcomeUnauthorized, uid, nil
+	}
+	if partstat == "" {
+		return OutcomeMalformed, uid, nil
+	}
+	email := fromAddr
 
 	// Staleness inputs (RFC 5546 3.2.3): a lower SEQUENCE, or an equal SEQUENCE
 	// with an older-or-equal DTSTAMP, must be ignored.
@@ -127,13 +148,24 @@ func ApplyReply(ctx context.Context, db *storage.DB, raw []byte) (outcome, uid s
 	if obj == nil {
 		obj, err = db.ObjectByUIDAny(ctx, uid)
 	}
-	if err != nil || obj == nil {
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return OutcomeNoMatch, uid, nil
+		}
+		// Transient failure: report it so the receiver leaves the message
+		// unretired and the reply is retried on the next poll.
+		return "", uid, err
+	}
+	if obj == nil {
 		return OutcomeNoMatch, uid, nil
 	}
 	applied, err := db.UpdateAttendeePartstatFromReply(ctx, obj.ID, email, partstat, "2.0", seq, dtstamp)
 	if err != nil {
-		// No such attendee on the event is still a "no match" for our purposes.
-		return OutcomeNoMatch, uid, nil
+		if errors.Is(err, storage.ErrNotFound) {
+			// No such attendee on the event is still a "no match" for our purposes.
+			return OutcomeNoMatch, uid, nil
+		}
+		return "", uid, err
 	}
 	if !applied {
 		// A newer reply for this attendee was already applied; ignore this one
